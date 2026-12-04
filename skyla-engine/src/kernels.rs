@@ -1,5 +1,5 @@
-use crate::arena::ATTENTION_CHUNK;
-use crate::backend::{DELTANET, HALF_INPUTS, SSM_CONV, SSM_NORM, TO_HALF};
+use crate::arena::{ATTENTION_CHUNK, PREFILL_CHUNK};
+use crate::backend::{ATTENTION_PREFILL, DELTANET, HALF_INPUTS, HYBRID, SSM_CONV, SSM_NORM, TO_HALF};
 use crate::gpu::{Buffer, Context, Pipeline};
 use crate::kv::KvPrecision;
 use anyhow::{bail, Result};
@@ -27,6 +27,7 @@ pub struct Kernels {
     pub qkv: Pipeline,
     pub attention: Pipeline,
     pub merge: Pipeline,
+    pub prefill: Option<Pipeline>,
     pub silu: Pipeline,
     pub take_last: Pipeline,
     pub logits: Pipeline,
@@ -148,16 +149,19 @@ impl Kernels {
             qkv: build(
                 pick(&s::QKV_PREP, &s::QKV_PREP_W32),
                 &[w0, a, a, kv, kv],
-                64,
+                68,
                 &[k8, v8, head_dim, c.n_rot as u32, gated],
             )?,
             attention: build(
                 pick(&s::ATTENTION, &s::ATTENTION_W32),
                 &[a, a, kv, kv, kv],
-                44,
+                48,
                 &[n_rep, ATTENTION_CHUNK, k8, v8, head_dim, q_head],
             )?,
             merge: build(&s::ATTENTION_MERGE, &[a, a], 24, &[head_dim, gated])?,
+            prefill: (HYBRID && head_dim == 128 && matches!(n_rep, 1 | 2 | 4))
+                .then(|| build(&ATTENTION_PREFILL, &[a, a, kv, kv, kv], 44, &[n_rep, k8, v8, gated, PREFILL_CHUNK]))
+                .transpose()?,
             silu: build(&s::SILU_MUL, &[a, a], 16, &[])?,
             take_last: build(&s::TAKE_LAST, &[a, a], 16, &[])?,
             logits: build(pick(&s::MOE_LOGITS, &s::MOE_LOGITS_W32), &[w0, a, a], 20, &[])?,

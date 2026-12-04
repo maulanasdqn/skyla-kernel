@@ -35,6 +35,7 @@ layout(push_constant) uniform Push {
     uint kv_stride;
     uint ks_off;
     uint vs_off;
+    uint ctx;
 } p;
 
 float block_max(float v) {
@@ -46,8 +47,8 @@ float block_max(float v) {
 }
 
 void store(bool q8, uint cache, uint scales, uint pos, uint head, uint t, float y0, float y1) {
-    uint kv_dim = p.n_kv * 128;
-    uint dst = cache + pos * kv_dim + head * 128;
+    uint row = head * p.ctx + pos;
+    uint dst = cache + row * 128;
     if (!q8) {
         kv[dst + t] = float16_t(y0);
         kv[dst + t + 64] = float16_t(y1);
@@ -58,7 +59,7 @@ void store(bool q8, uint cache, uint scales, uint pos, uint head, uint t, float 
     kv8[dst + t] = int8_t(s0 > 0.0 ? round(y0 / s0) : 0.0);
     kv8[dst + t + 64] = int8_t(s1 > 0.0 ? round(y1 / s1) : 0.0);
     if (t % 32 == 0) {
-        uint sdst = scales + pos * (kv_dim / 32) + head * 4 + t / 32;
+        uint sdst = scales + row * 4 + t / 32;
         kv[sdst] = float16_t(s0);
         kv[sdst + 2] = float16_t(s1);
     }

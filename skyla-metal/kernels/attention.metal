@@ -46,6 +46,7 @@ struct Push {
     uint part_stride;
     uint ks_off;
     uint vs_off;
+    uint ctx;
 };
 
 static inline void load(
@@ -56,7 +57,7 @@ static inline void load(
     constant Push &p,
     bool q8, uint cache, uint scales, uint i, uint kvh, uint lane)
 {
-    uint at = i * p.n_kv * (HEAD_DIM / 2) + kvh * (HEAD_DIM / 2) + lane * (E / 2);
+    uint at = (kvh * p.ctx + i) * (HEAD_DIM / 2) + lane * (E / 2);
     if (!q8) {
         for (uint n = 0; n < NV; n++) {
             float2 lo = float2(kv[cache / 2 + at + 2 * n]);
@@ -65,7 +66,7 @@ static inline void load(
         }
         return;
     }
-    float s = float(kvs[scales + i * (p.n_kv * HEAD_DIM / 32) + kvh * (HEAD_DIM / 32) + lane * E / 32]);
+    float s = float(kvs[scales + (kvh * p.ctx + i) * (HEAD_DIM / 32) + lane * E / 32]);
     for (uint n = 0; n < NV; n++) {
         uint b = cache + at * 2 + 4 * n;
         v[n] = float4(kv8[b], kv8[b + 1], kv8[b + 2], kv8[b + 3]) * s;

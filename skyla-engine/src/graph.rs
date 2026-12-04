@@ -1,4 +1,4 @@
-use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
+use crate::arena::{Arena, ATTENTION_CHUNK, BATCH, PREFILL_CHUNK};
 use crate::backend::HYBRID;
 use crate::backend::MATMUL_TILE_COLS;
 use crate::gpu::{Context, Recorder, Recording};
@@ -81,10 +81,51 @@ impl Graph<'_> {
             a.s_kv,
             a.k_scales(l),
             a.v_scales(l),
+            a.max_ctx,
         ];
         self.r.dispatch(&self.k.qkv, [heads, b, 1], &push);
         self.stage("qk norm + rope");
         let scale = 1.0 / (c.head_dim as f32).sqrt();
+        let chunk = match self.k.prefill.as_ref().filter(|_| bt) {
+            Some(prefill) => {
+                let push = [
+                    a.q,
+                    a.part,
+                    a.k_cache(l),
+                    a.v_cache(l),
+                    a.k_scales(l),
+                    a.v_scales(l),
+                    a.max_ctx,
+                    scale.to_bits(),
+                    a.s_q,
+                    a.s_part,
+                    a.n_split,
+                ];
+                let tokens = 32 / (c.n_head / c.n_head_kv) as u32;
+                let splits = a.max_ctx.div_ceil(PREFILL_CHUNK);
+                self.r
+                    .dispatch(prefill, [c.n_head_kv as u32, b.div_ceil(tokens), splits], &push);
+                PREFILL_CHUNK
+            }
+            None => {
+                self.split_attention(l, scale);
+                ATTENTION_CHUNK
+            }
+        };
+        self.stage("attention");
+        let mut push = vec![a.part, a.attn, a.n_split, chunk, a.s_part, a.s_attn];
+        if HYBRID {
+            push.extend([a.q, a.s_q]);
+        }
+        self.r.dispatch(&self.k.merge, [c.n_head as u32, b, 1], &push);
+        self.stage("attention merge");
+        let xa = self.input((a.attn, a.s_attn), c.n_head * c.head_dim, 1);
+        self.matvec(at.wo, xa, (a.x, a.s_embd), true, bt);
+        self.stage("matvec o");
+    }
+
+    fn split_attention(&self, l: usize, scale: f32) {
+        let (a, c, b) = (self.a, self.c, self.b);
         let push = [
             a.q,
             a.part,
@@ -97,19 +138,10 @@ impl Graph<'_> {
             a.s_part,
             a.k_scales(l),
             a.v_scales(l),
+            a.max_ctx,
         ];
         self.r
             .dispatch(&self.k.attention, [c.n_head_kv as u32, a.n_split, b], &push);
-        self.stage("attention");
-        let mut push = vec![a.part, a.attn, a.n_split, ATTENTION_CHUNK, a.s_part, a.s_attn];
-        if HYBRID {
-            push.extend([a.q, a.s_q]);
-        }
-        self.r.dispatch(&self.k.merge, [c.n_head as u32, b, 1], &push);
-        self.stage("attention merge");
-        let xa = self.input((a.attn, a.s_attn), c.n_head * c.head_dim, 1);
-        self.matvec(at.wo, xa, (a.x, a.s_embd), true, bt);
-        self.stage("matvec o");
     }
 
     fn deltanet(&self, l: usize, d: &DeltaNet) {

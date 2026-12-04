@@ -37,10 +37,11 @@ layout(push_constant) uniform Push {
     uint part_stride;
     uint ks_off;
     uint vs_off;
+    uint ctx;
 } p;
 
 VEC load(bool q8, uint cache, uint scales, uint i, uint kvh, uint lane) {
-    uint at = i * p.n_kv * 64 + kvh * 64 + lane * (E / 2);
+    uint at = (kvh * p.ctx + i) * 64 + lane * (E / 2);
     VEC v;
     if (!q8) {
         for (uint e = 0; e < E / 2; e++) {
@@ -50,7 +51,7 @@ VEC load(bool q8, uint cache, uint scales, uint i, uint kvh, uint lane) {
         }
         return v;
     }
-    float s = float(kvs[scales + i * (p.n_kv * 4) + kvh * 4 + lane * E / 32]);
+    float s = float(kvs[scales + (kvh * p.ctx + i) * 4 + lane * E / 32]);
     for (uint e = 0; e < E; e++) {
         v[e] = float(kv8[cache + at * 2 + e]);
     }

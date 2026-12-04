@@ -4,6 +4,7 @@ use anyhow::{ensure, Result};
 use skyla_ref::Config;
 
 pub const ATTENTION_CHUNK: u32 = 64;
+pub const PREFILL_CHUNK: u32 = 256;
 pub const BATCH: usize = 128;
 
 pub struct Arena {

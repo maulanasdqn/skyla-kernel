@@ -47,6 +47,7 @@ struct Push {
     uint kv_stride;
     uint ks_off;
     uint vs_off;
+    uint ctx;
 };
 
 static inline float block_max(float v) {
@@ -63,8 +64,8 @@ static inline void store(
     constant Push &p,
     bool q8, uint cache, uint scales, uint pos, uint head, uint i, float y)
 {
-    uint kv_dim = p.n_kv * HEAD_DIM;
-    uint dst = cache + pos * kv_dim + head * HEAD_DIM + i;
+    uint row = head * p.ctx + pos;
+    uint dst = cache + row * HEAD_DIM + i;
     if (!q8) {
         kv[dst] = half(y);
         return;
@@ -72,7 +73,7 @@ static inline void store(
     float s = block_max(y) / 127.0f;
     kv8[dst] = char(s > 0.0f ? round(y / s) : 0.0f);
     if (i % 32 == 0) {
-        kv[scales + pos * (kv_dim / 32) + head * (HEAD_DIM / 32) + i / 32] = half(s);
+        kv[scales + row * (HEAD_DIM / 32) + i / 32] = half(s);
     }
 }
 
