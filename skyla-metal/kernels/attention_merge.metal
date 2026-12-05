@@ -12,6 +12,15 @@ constant bool GATED = (SPEC_1) != 0;
 
 constant uint PART = HEAD_DIM + 2;
 
+// A zero chunk sizes the key splits at run time (decode): the positions are
+// spread over all n_split splits, which the engine sets to fill the GPU.
+// attention_merge uses the same rule.
+constant uint MIN_CHUNK = 8;
+
+static inline uint split_chunk(uint chunk, uint n_pos, uint n_split) {
+    return chunk != 0 ? chunk : max(MIN_CHUNK, (n_pos + n_split - 1) / n_split);
+}
+
 struct Push {
     uint part_off;
     uint o_off;
@@ -35,7 +44,9 @@ kernel void attention_merge(
     if (tok >= ctl[2]) {
         return;
     }
-    uint used = (ctl[1] + tok + p.chunk) / p.chunk;
+    uint n_pos = ctl[1] + tok + 1;
+    uint chunk = split_chunk(p.chunk, n_pos, p.n_split);
+    uint used = (n_pos + chunk - 1) / chunk;
     uint first = p.part_off + tok * p.part_stride + h * p.n_split * PART;
 
     float big = -1e30f;
