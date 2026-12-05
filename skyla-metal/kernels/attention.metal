@@ -34,6 +34,15 @@ constant uint E = HEAD_DIM / LANES;
 constant uint NV = E / 4;
 constant uint PART = HEAD_DIM + 2;
 
+// A zero chunk sizes the key splits at run time (decode): the positions are
+// spread over all n_split splits, which the engine sets to fill the GPU.
+// attention_merge uses the same rule.
+constant uint MIN_CHUNK = 8;
+
+static inline uint split_chunk(uint chunk, uint n_pos, uint n_split) {
+    return chunk != 0 ? chunk : max(MIN_CHUNK, (n_pos + n_split - 1) / n_split);
+}
+
 struct Push {
     uint q_off;
     uint part_off;
@@ -87,7 +96,8 @@ kernel void attention(
     uint split = wg.y;
     uint tok = wg.z;
     uint n_pos = ctl[1] + tok + 1;
-    if (tok >= ctl[2] || split * CHUNK >= n_pos) {
+    uint chunk = split_chunk(CHUNK, n_pos, p.n_split);
+    if (tok >= ctl[2] || split * chunk >= n_pos) {
         return;
     }
     uint lane = lid.x;
@@ -108,8 +118,8 @@ kernel void attention(
         l[j] = 0.0f;
     }
 
-    uint end = min(split * CHUNK + CHUNK, n_pos);
-    for (uint i = split * CHUNK; i < end; i++) {
+    uint end = min(split * chunk + chunk, n_pos);
+    for (uint i = split * chunk; i < end; i++) {
         float4 k[NV];
         float4 v[NV];
         load(k, kv, kv8, kvs, p, K_Q8, p.kc_off, p.ks_off, i, kvh, lane);

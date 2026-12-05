@@ -11,6 +11,9 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+const PARTS: usize = 8;
+const FIRST_PART: usize = 20;
+
 enum Cmd {
     Dispatch {
         state: State,
@@ -85,21 +88,32 @@ impl Context {
     }
 
     pub fn replay(&self, r: &Recording) -> Result<()> {
-        let segments: Vec<&[Cmd]> = r.cmds.split_inclusive(|c| matches!(c, Cmd::Mark(_))).collect();
-        let profiled = segments.len() > 1;
+        let profiled = r.cmds.iter().any(|c| matches!(c, Cmd::Mark(_)));
+        let segments: Vec<&[Cmd]> = match profiled {
+            true => r.cmds.split_inclusive(|c| matches!(c, Cmd::Mark(_))).collect(),
+            false => parts(&r.cmds),
+        };
         let mut marks = Vec::new();
         autoreleasepool(|_| -> Result<()> {
-            let mut last = None;
-            for segment in &segments {
+            let mut pending = Vec::new();
+            for (i, segment) in segments.iter().enumerate() {
                 let cb = self
                     .queue
                     .commandBufferWithUnretainedReferences()
                     .ok_or_else(|| anyhow!("creating a Metal command buffer"))?;
+                let step = self.step.get();
+                if i > 0 && !profiled {
+                    cb.encodeWaitForEvent_value(&self.event, step);
+                }
                 let enc = cb
                     .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
                     .ok_or_else(|| anyhow!("creating a compute encoder"))?;
                 encode(&enc, segment);
                 enc.endEncoding();
+                if i + 1 < segments.len() && !profiled {
+                    self.step.set(step + 1);
+                    cb.encodeSignalEvent_value(&self.event, step + 1);
+                }
                 cb.commit();
                 if profiled {
                     finish(&cb)?;
@@ -107,10 +121,10 @@ impl Context {
                         marks.push((*label, (cb.GPUEndTime() - cb.GPUStartTime()) * 1e9));
                     }
                 }
-                last = Some(cb);
+                pending.push(cb);
             }
-            if let Some(cb) = last {
-                finish(&cb)?;
+            for cb in pending.iter().filter(|_| !profiled) {
+                finish(cb)?;
             }
             Ok(())
         })?;
@@ -164,4 +178,24 @@ fn finish(cb: &objc2::runtime::ProtocolObject<dyn MTLCommandBuffer>) -> Result<(
                 .unwrap_or_default()
         )),
     }
+}
+
+/// Splits a recording into command buffers at barriers. The GPU starts on the
+/// small first part while the CPU encodes the rest, and an event keeps the
+/// parts in order.
+fn parts(cmds: &[Cmd]) -> Vec<&[Cmd]> {
+    let mut out = Vec::new();
+    let mut rest = cmds;
+    let mut target = FIRST_PART;
+    while out.len() + 1 < PARTS && rest.len() > target {
+        let Some(at) = rest[target..].iter().position(|c| matches!(c, Cmd::Barrier)) else {
+            break;
+        };
+        let (part, tail) = rest.split_at(target + at + 1);
+        out.push(part);
+        rest = tail;
+        target = rest.len() / (PARTS - out.len());
+    }
+    out.push(rest);
+    out
 }

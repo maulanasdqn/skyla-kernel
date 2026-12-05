@@ -10,6 +10,10 @@ use skyla_gguf::DType;
 use skyla_ref::Config;
 use skyla_shaders::Shader;
 
+/// The split size of decode attention; 0 sizes it at run time (Metal only).
+pub const DECODE_CHUNK: u32 = if HYBRID { 0 } else { ATTENTION_CHUNK };
+/// The simdgroups that run-time decode attention spreads its splits over.
+pub const DECODE_GROUPS: u32 = 128;
 pub const Q8_0_TACTIC: (u32, u32) = (4, 2);
 pub const KQUANT_TACTIC: (u32, u32) = (2, 4);
 pub const KQUANT_TACTIC_W32: (u32, u32) = (8, 1);
@@ -29,6 +33,9 @@ pub struct Kernels {
     pub rmsnorm: Pipeline,
     pub qkv: Pipeline,
     pub attention: Pipeline,
+    /// The attention kernel for one token. On Metal it sizes its key splits
+    /// at run time, and the merge gets chunk 0 to do the same.
+    pub decode_attention: Pipeline,
     pub merge: Pipeline,
     pub prefill: Option<Prefill>,
     pub silu: Pipeline,
@@ -170,6 +177,12 @@ impl Kernels {
                 &[a, a, kv, kv, kv],
                 48,
                 &[n_rep, ATTENTION_CHUNK, k8, v8, head_dim, q_head],
+            )?,
+            decode_attention: build(
+                pick(&s::ATTENTION, &s::ATTENTION_W32),
+                &[a, a, kv, kv, kv],
+                48,
+                &[n_rep, DECODE_CHUNK, k8, v8, head_dim, q_head],
             )?,
             merge: build(&s::ATTENTION_MERGE, &[a, a], 24, &[head_dim, gated])?,
             prefill: match (head_dim, k8) {

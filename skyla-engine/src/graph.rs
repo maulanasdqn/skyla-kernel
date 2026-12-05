@@ -2,7 +2,7 @@ use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
 use crate::backend::HYBRID;
 use crate::backend::MATMUL_TILE_COLS;
 use crate::gpu::{Context, Recorder, Recording};
-use crate::kernels::Kernels;
+use crate::kernels::{Kernels, DECODE_CHUNK, DECODE_GROUPS};
 use crate::weights::{Attention, DeltaNet, LayerWeights, Mixer, QMatrix, Weights};
 use anyhow::Result;
 use skyla_gguf::DType;
@@ -112,11 +112,15 @@ impl Graph<'_> {
             }
             None => {
                 self.split_attention(l, scale);
-                ATTENTION_CHUNK
+                if bt {
+                    ATTENTION_CHUNK
+                } else {
+                    DECODE_CHUNK
+                }
             }
         };
         self.stage("attention");
-        let mut push = vec![a.part, a.attn, a.n_split, chunk, a.s_part, a.s_attn];
+        let mut push = vec![a.part, a.attn, self.n_split(), chunk, a.s_part, a.s_attn];
         if HYBRID {
             push.extend([a.q, a.s_q]);
         }
@@ -127,6 +131,15 @@ impl Graph<'_> {
         self.stage("matvec o");
     }
 
+    /// The key splits of split attention. Decode with a run-time chunk uses
+    /// enough splits for DECODE_GROUPS simdgroups over all KV heads.
+    fn n_split(&self) -> u32 {
+        match (self.batched, DECODE_CHUNK) {
+            (false, 0) => self.a.n_split.min(DECODE_GROUPS / self.c.n_head_kv as u32).max(1),
+            _ => self.a.n_split,
+        }
+    }
+
     fn split_attention(&self, l: usize, scale: f32) {
         let (a, c, b) = (self.a, self.c, self.b);
         let push = [
@@ -135,7 +148,7 @@ impl Graph<'_> {
             a.k_cache(l),
             a.v_cache(l),
             c.n_head_kv as u32,
-            a.n_split,
+            self.n_split(),
             scale.to_bits(),
             a.s_q,
             a.s_part,
@@ -143,8 +156,13 @@ impl Graph<'_> {
             a.v_scales(l),
             a.max_ctx,
         ];
+        let pipeline = if self.batched {
+            &self.k.attention
+        } else {
+            &self.k.decode_attention
+        };
         self.r
-            .dispatch(&self.k.attention, [c.n_head_kv as u32, a.n_split, b], &push);
+            .dispatch(pipeline, [c.n_head_kv as u32, self.n_split(), b], &push);
     }
 
     fn deltanet(&self, l: usize, d: &DeltaNet) {
