@@ -16,18 +16,26 @@ using namespace metal;
 #define SPEC_3 0
 #endif
 #ifndef SPEC_4
-#define SPEC_4 256
+#define SPEC_4 512
+#endif
+#ifndef SPEC_5
+#define SPEC_5 128
 #endif
 constant uint N_REP = SPEC_0;
 constant bool V_Q8 = (SPEC_2) != 0;
 constant bool GATED = (SPEC_3) != 0;
 constant uint CHUNK = SPEC_4;
 
-constant uint D = 128;
-constant uint ROWS = 64;
+// The tiles fill the 32 KB of threadgroup memory: Q is ROWS x D half and
+// the staged values are KT x D half.
+constant uint D = SPEC_5;
+constant uint ROWS = D == 128 ? 64 : 32;
 constant uint QT = ROWS / N_REP;
-constant uint KT = 32;
+constant uint KT = D == 128 ? 32 : 16;
 constant uint NT = 128;
+// Threads that share one row of S, and the columns each of them takes.
+constant uint TPR = NT / ROWS;
+constant uint COLS = KT / TPR;
 constant uint Q_HEAD = GATED ? 2 * D : D;
 constant uint PART = D + 2;
 
@@ -116,9 +124,8 @@ kernel void attention_tensor(
         }
     }
 
-    // Two threads own each row of S: columns c0 .. c0 + KT / 2.
-    uint r = t / 2;
-    uint c0 = (t % 2) * (KT / 2);
+    uint r = t / TPR;
+    uint c0 = (t % TPR) * COLS;
     uint qpos = start + q0 + r % QT;
     float m = -1e30f;
     float l = 0.0f;
@@ -146,34 +153,38 @@ kernel void attention_tensor(
         qk.run(tq, tk, ts);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        float x[KT / 2];
-        bool ok[KT / 2];
+        float x[COLS];
+        bool ok[COLS];
         float mx = -1e30f;
         #pragma unroll
-        for (uint e = 0; e < KT / 2; e++) {
+        for (uint e = 0; e < COLS; e++) {
             ok[e] = i0 + c0 + e <= qpos && c0 + e < n;
             x[e] = ss[r * KT + c0 + e] * p.scale;
             mx = ok[e] ? max(mx, x[e]) : mx;
         }
-        mx = max(mx, simd_shuffle_xor(mx, 1));
+        for (uint s = 1; s < TPR; s *= 2) {
+            mx = max(mx, simd_shuffle_xor(mx, s));
+        }
         float mn = max(m, mx);
         float sum = 0.0f;
         #pragma unroll
-        for (uint e = 0; e < KT / 2; e++) {
+        for (uint e = 0; e < COLS; e++) {
             x[e] = ok[e] ? exp(x[e] - mn) : 0.0f;
             sum += x[e];
         }
-        sum += simd_shuffle_xor(sum, 1);
+        for (uint s = 1; s < TPR; s *= 2) {
+            sum += simd_shuffle_xor(sum, s);
+        }
         float cf = exp(m - mn);
         l = l * cf + sum;
         m = mn;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup half *ps = (threadgroup half *)ss;
         #pragma unroll
-        for (uint e = 0; e < KT / 2; e++) {
+        for (uint e = 0; e < COLS; e++) {
             ps[r * KT + c0 + e] = half(x[e]);
         }
-        if (t % 2 == 0) {
+        if (t % TPR == 0) {
             cfs[r] = cf;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -200,7 +211,7 @@ kernel void attention_tensor(
             }
         }
     }
-    if (t % 2 == 0 && r % QT < n_tok) {
+    if (t % TPR == 0 && r % QT < n_tok) {
         uint head = kvh * N_REP + r / QT;
         device float *base = a + p.part_off + (q0 + r % QT) * p.part_stride + (head * p.n_split + split) * PART;
         base[0] = m;

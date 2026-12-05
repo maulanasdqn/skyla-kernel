@@ -167,17 +167,18 @@ impl Kernels {
                 &[n_rep, ATTENTION_CHUNK, k8, v8, head_dim, q_head],
             )?,
             merge: build(&s::ATTENTION_MERGE, &[a, a], 24, &[head_dim, gated])?,
-            prefill: (HYBRID && head_dim == 128 && matches!(n_rep, 1 | 2 | 4))
-                .then(|| {
-                    let (shader, rows, chunk) = match k8 {
-                        0 => (&ATTENTION_TENSOR, 64, 512),
-                        _ => (&ATTENTION_PREFILL, 32, 256),
-                    };
-                    let spec = [n_rep, k8, v8, gated, chunk];
-                    let pipeline = build(shader, &[a, a, kv, kv, kv], 44, &spec)?;
-                    Ok::<_, anyhow::Error>(Prefill { pipeline, rows, chunk })
-                })
-                .transpose()?,
+            prefill: match (head_dim, k8) {
+                _ if !HYBRID || !matches!(n_rep, 1 | 2 | 4) => None,
+                (128 | 256, 0) => Some((&ATTENTION_TENSOR, 8192 / head_dim, 512)),
+                (128, _) => Some((&ATTENTION_PREFILL, 32, 256)),
+                _ => None,
+            }
+            .map(|(shader, rows, chunk)| {
+                let spec = [n_rep, k8, v8, gated, chunk, head_dim];
+                let pipeline = build(shader, &[a, a, kv, kv, kv], 44, &spec)?;
+                Ok::<_, anyhow::Error>(Prefill { pipeline, rows, chunk })
+            })
+            .transpose()?,
             silu: build(&s::SILU_MUL, &[a, a], 16, &[])?,
             take_last: build(&s::TAKE_LAST, &[a, a], 16, &[])?,
             logits: build(pick(&s::MOE_LOGITS, &s::MOE_LOGITS_W32), &[w0, a, a], 20, &[])?,
