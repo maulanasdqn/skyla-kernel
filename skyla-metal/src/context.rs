@@ -4,10 +4,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLCommandQueue, MTLCompileOptions, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLCommandQueue, MTLCompileOptions, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLEvent,
     MTLLanguageVersion, MTLLibrary, MTLResourceOptions,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 pub(crate) type Device = ProtocolObject<dyn MTLDevice>;
@@ -21,6 +21,8 @@ pub struct Context {
     pub subgroup_size: u32,
     pub max_allocation_size: u64,
     states: RefCell<HashMap<(&'static str, Vec<u32>), State>>,
+    pub(crate) event: Retained<ProtocolObject<dyn MTLEvent>>,
+    pub(crate) step: Cell<u64>,
 }
 
 impl Context {
@@ -30,12 +32,15 @@ impl Context {
             .newCommandQueue()
             .ok_or_else(|| anyhow!("creating a Metal command queue"))?;
         let max_allocation_size = device.maxBufferLength() as u64;
+        let event = device.newEvent().ok_or_else(|| anyhow!("creating a Metal event"))?;
         Ok(Self {
             device,
             queue,
             subgroup_size: 32,
             max_allocation_size,
             states: RefCell::new(HashMap::new()),
+            event,
+            step: Cell::new(0),
         })
     }
 
