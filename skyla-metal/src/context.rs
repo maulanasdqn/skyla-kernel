@@ -2,9 +2,9 @@ use crate::Buffer;
 use anyhow::{anyhow, Context as _, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo, NSString};
 use objc2_metal::{
-    MTLCommandQueue, MTLCompileOptions, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLCommandQueue, MTLCompileOptions, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily,
     MTLLanguageVersion, MTLLibrary, MTLResourceOptions,
 };
 use std::cell::RefCell;
@@ -14,6 +14,11 @@ pub(crate) type Device = ProtocolObject<dyn MTLDevice>;
 pub(crate) type State = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
 const MAX_BUFFER: u64 = 1 << 32;
+const TENSOR_OS: NSOperatingSystemVersion = NSOperatingSystemVersion {
+    majorVersion: 26,
+    minorVersion: 0,
+    patchVersion: 0,
+};
 
 pub struct Context {
     pub(crate) device: Retained<Device>,
@@ -37,6 +42,11 @@ impl Context {
             max_allocation_size,
             states: RefCell::new(HashMap::new()),
         })
+    }
+
+    pub fn has_tensor_units(&self) -> bool {
+        NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(TENSOR_OS)
+            && self.device.supportsFamily(MTLGPUFamily::Metal4)
     }
 
     pub fn device_name(&self) -> String {

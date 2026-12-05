@@ -1,5 +1,8 @@
 use crate::arena::ATTENTION_CHUNK;
-use crate::backend::{ATTENTION_PREFILL, ATTENTION_TENSOR, DELTANET, HALF_INPUTS, HYBRID, SSM_CONV, SSM_NORM, TO_HALF};
+use crate::backend::{
+    has_tensor_units, ATTENTION_PREFILL, ATTENTION_TENSOR, DELTANET, HALF_INPUTS, HYBRID, MATMUL_SIMD, SSM_CONV,
+    SSM_NORM, TO_HALF,
+};
 use crate::gpu::{Buffer, Context, Pipeline};
 use crate::kv::KvPrecision;
 use anyhow::{bail, Result};
@@ -142,6 +145,8 @@ impl Kernels {
         };
         let w0 = &weights[0];
         let mm = (0, 0);
+        let tensor = has_tensor_units(ctx);
+        let matmul = if tensor || !HYBRID { &s::MATMUL } else { &MATMUL_SIMD };
         Ok(Self {
             decode: [
                 decode(&s::MATVEC_Q8_0, &s::MATVEC_Q8_0_W32, true, 36, Q8_0_TACTIC)?,
@@ -149,9 +154,9 @@ impl Kernels {
                 decode(&s::MATVEC_Q6K, &s::MATVEC_Q6K_W32, true, 44, kquant)?,
             ],
             batch: [
-                matvec(ctx, kind(&s::MATMUL, true, 52, Some(0), mm), weights, a)?,
-                matvec(ctx, kind(&s::MATMUL, true, 52, Some(1), mm), weights, a)?,
-                matvec(ctx, kind(&s::MATMUL, true, 52, Some(2), mm), weights, a)?,
+                matvec(ctx, kind(matmul, true, 52, Some(0), mm), weights, a)?,
+                matvec(ctx, kind(matmul, true, 52, Some(1), mm), weights, a)?,
+                matvec(ctx, kind(matmul, true, 52, Some(2), mm), weights, a)?,
             ],
             rmsnorm: build(pick(&s::RMSNORM, &s::RMSNORM_W32), &[w0, a, a], 24, &[])?,
             qkv: build(
@@ -169,7 +174,7 @@ impl Kernels {
             merge: build(&s::ATTENTION_MERGE, &[a, a], 24, &[head_dim, gated])?,
             prefill: match (head_dim, k8) {
                 _ if !HYBRID || !matches!(n_rep, 1 | 2 | 4) => None,
-                (128 | 256, 0) => Some((&ATTENTION_TENSOR, 8192 / head_dim, 512)),
+                (128 | 256, 0) if tensor => Some((&ATTENTION_TENSOR, 8192 / head_dim, 512)),
                 (128, _) => Some((&ATTENTION_PREFILL, 32, 256)),
                 _ => None,
             }
