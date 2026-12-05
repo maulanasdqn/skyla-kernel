@@ -38,6 +38,11 @@ pub const ATTENTION_PREFILL: skyla_shaders::Shader = skyla_shaders::Shader {
     spirv: &[],
 };
 
+pub const ATTENTION_TENSOR: skyla_shaders::Shader = skyla_shaders::Shader {
+    name: "attention_tensor",
+    spirv: &[],
+};
+
 pub const SSM_NORM: skyla_shaders::Shader = skyla_shaders::Shader {
     name: "ssm_norm",
     spirv: &[],

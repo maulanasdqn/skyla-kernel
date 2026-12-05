@@ -1,4 +1,4 @@
-use crate::arena::{Arena, ATTENTION_CHUNK, BATCH, PREFILL_CHUNK};
+use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
 use crate::backend::HYBRID;
 use crate::backend::MATMUL_TILE_COLS;
 use crate::gpu::{Context, Recorder, Recording};
@@ -101,11 +101,14 @@ impl Graph<'_> {
                     a.s_part,
                     a.n_split,
                 ];
-                let tokens = 32 / (c.n_head / c.n_head_kv) as u32;
-                let splits = a.max_ctx.div_ceil(PREFILL_CHUNK);
-                self.r
-                    .dispatch(prefill, [c.n_head_kv as u32, b.div_ceil(tokens), splits], &push);
-                PREFILL_CHUNK
+                let tokens = prefill.rows / (c.n_head / c.n_head_kv) as u32;
+                let splits = a.max_ctx.div_ceil(prefill.chunk);
+                self.r.dispatch(
+                    &prefill.pipeline,
+                    [c.n_head_kv as u32, b.div_ceil(tokens), splits],
+                    &push,
+                );
+                prefill.chunk
             }
             None => {
                 self.split_attention(l, scale);

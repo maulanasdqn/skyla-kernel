@@ -1,5 +1,5 @@
-use crate::arena::{ATTENTION_CHUNK, PREFILL_CHUNK};
-use crate::backend::{ATTENTION_PREFILL, DELTANET, HALF_INPUTS, HYBRID, SSM_CONV, SSM_NORM, TO_HALF};
+use crate::arena::ATTENTION_CHUNK;
+use crate::backend::{ATTENTION_PREFILL, ATTENTION_TENSOR, DELTANET, HALF_INPUTS, HYBRID, SSM_CONV, SSM_NORM, TO_HALF};
 use crate::gpu::{Buffer, Context, Pipeline};
 use crate::kv::KvPrecision;
 use anyhow::{bail, Result};
@@ -27,7 +27,7 @@ pub struct Kernels {
     pub qkv: Pipeline,
     pub attention: Pipeline,
     pub merge: Pipeline,
-    pub prefill: Option<Pipeline>,
+    pub prefill: Option<Prefill>,
     pub silu: Pipeline,
     pub take_last: Pipeline,
     pub logits: Pipeline,
@@ -98,6 +98,14 @@ fn wave32(ctx: &Context) -> Result<bool> {
     }
 }
 
+/// The batched attention kernel for prefill. One threadgroup takes `rows`
+/// query rows over `chunk` keys.
+pub struct Prefill {
+    pub pipeline: Pipeline,
+    pub rows: u32,
+    pub chunk: u32,
+}
+
 impl Kernels {
     pub fn new(
         ctx: &Context,
@@ -160,7 +168,15 @@ impl Kernels {
             )?,
             merge: build(&s::ATTENTION_MERGE, &[a, a], 24, &[head_dim, gated])?,
             prefill: (HYBRID && head_dim == 128 && matches!(n_rep, 1 | 2 | 4))
-                .then(|| build(&ATTENTION_PREFILL, &[a, a, kv, kv, kv], 44, &[n_rep, k8, v8, gated, PREFILL_CHUNK]))
+                .then(|| {
+                    let (shader, rows, chunk) = match k8 {
+                        0 => (&ATTENTION_TENSOR, 64, 512),
+                        _ => (&ATTENTION_PREFILL, 32, 256),
+                    };
+                    let spec = [n_rep, k8, v8, gated, chunk];
+                    let pipeline = build(shader, &[a, a, kv, kv, kv], 44, &spec)?;
+                    Ok::<_, anyhow::Error>(Prefill { pipeline, rows, chunk })
+                })
                 .transpose()?,
             silu: build(&s::SILU_MUL, &[a, a], 16, &[])?,
             take_last: build(&s::TAKE_LAST, &[a, a], 16, &[])?,
