@@ -14,6 +14,8 @@ use skyla_shaders::Shader;
 pub const DECODE_CHUNK: u32 = if HYBRID { 0 } else { ATTENTION_CHUNK };
 /// The simdgroups that run-time decode attention spreads its splits over.
 pub const DECODE_GROUPS: u32 = 128;
+/// Query heads that one simdgroup of the Metal attention kernel takes.
+pub const ATTENTION_HEADS: u32 = 4;
 pub const Q8_0_TACTIC: (u32, u32) = (4, 2);
 pub const KQUANT_TACTIC: (u32, u32) = (2, 4);
 pub const KQUANT_TACTIC_W32: (u32, u32) = (8, 1);

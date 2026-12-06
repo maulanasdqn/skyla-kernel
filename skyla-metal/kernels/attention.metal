@@ -34,9 +34,12 @@ constant uint Q_HEAD = SPEC_5;
 constant uint EL = HEAD_DIM / LANES;
 constant uint NV = EL / 4;
 constant uint PART = HEAD_DIM + 2;
-// Keys loaded before use. Two keep the q and acc arrays of up to four heads
-// in registers; eight heads need four keys in flight to hide the loads.
-constant uint UNROLL = N_REP >= 8 ? 4 : 2;
+// Query heads that one simdgroup takes. With eight heads per KV head, two
+// simdgroups read the same keys, but four heads keep the work per key low
+// enough to hide the loads. The engine dispatches N_REP / HP of them.
+constant uint HP = N_REP < 4 ? N_REP : 4;
+// Keys loaded before use. Two keep the q and acc arrays in registers.
+constant uint UNROLL = 2;
 
 // A zero chunk sizes the key splits at run time (decode): the positions are
 // spread over all n_split splits, which the engine sets to fill the GPU.
@@ -84,12 +87,8 @@ static inline void load(
     }
 }
 
-// Up to four heads, a shuffle butterfly is faster than simd_sum, which
-// eight heads prefer.
+// A shuffle butterfly; simd_sum is slower here on Apple GPUs.
 static inline float lane_sum(float v) {
-    if (N_REP >= 8) {
-        return simd_sum(v);
-    }
     for (ushort d = 1; d < LANES; d *= 2) {
         v += simd_shuffle_xor(v, d);
     }
@@ -106,8 +105,8 @@ kernel void attention(
     uint3 wg   [[threadgroup_position_in_grid]],
     uint3 lid  [[thread_position_in_threadgroup]])
 {
-    uint kvh = wg.x;
-    uint h0 = kvh * N_REP;
+    uint kvh = wg.x / (N_REP / HP);
+    uint h0 = wg.x * HP;
     uint split = wg.y;
     uint tok = wg.z;
     uint n_pos = ctl[1] + tok + 1;
@@ -119,11 +118,11 @@ kernel void attention(
     uint q_base = p.q_off + tok * p.q_stride;
     uint part_base = p.part_off + tok * p.part_stride;
 
-    float4 q[N_REP][NV];
-    float m[N_REP];
-    float l[N_REP];
-    float4 acc[N_REP][NV];
-    for (uint j = 0; j < N_REP; j++) {
+    float4 q[HP][NV];
+    float m[HP];
+    float l[HP];
+    float4 acc[HP][NV];
+    for (uint j = 0; j < HP; j++) {
         uint qb = q_base + (h0 + j) * Q_HEAD + lane * EL;
         for (uint n = 0; n < NV; n++) {
             q[j][n] = float4(a[qb + 4 * n], a[qb + 4 * n + 1], a[qb + 4 * n + 2], a[qb + 4 * n + 3]) * p.scale;
@@ -142,7 +141,7 @@ kernel void attention(
             load(k[u], kv, kv8, kvs, p, K_Q8, p.kc_off, p.ks_off, i, kvh, lane);
             load(v[u], kv, kv8, kvs, p, V_Q8, p.vc_off, p.vs_off, i, kvh, lane);
         }
-        for (uint j = 0; j < N_REP; j++) {
+        for (uint j = 0; j < HP; j++) {
             float s[UNROLL];
             float mn = m[j];
             for (uint u = 0; u < UNROLL; u++) {
@@ -170,7 +169,7 @@ kernel void attention(
         }
     }
 
-    for (uint j = 0; j < N_REP; j++) {
+    for (uint j = 0; j < HP; j++) {
         uint base = part_base + ((h0 + j) * p.n_split + split) * PART;
         if (lane == 0) {
             a[base] = m[j];

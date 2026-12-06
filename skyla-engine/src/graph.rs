@@ -2,7 +2,7 @@ use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
 use crate::backend::HYBRID;
 use crate::backend::MATMUL_TILE_COLS;
 use crate::gpu::{Context, Recorder, Recording};
-use crate::kernels::{Input, Kernels, DECODE_CHUNK, DECODE_GROUPS};
+use crate::kernels::{Input, Kernels, ATTENTION_HEADS, DECODE_CHUNK, DECODE_GROUPS};
 use crate::weights::{Attention, DeltaNet, LayerWeights, Mixer, QMatrix, Weights};
 use anyhow::Result;
 use skyla_gguf::DType;
@@ -192,8 +192,12 @@ impl Graph<'_> {
         } else {
             &self.k.decode_attention
         };
-        self.r
-            .dispatch(pipeline, [c.n_head_kv as u32, self.n_split(), b], &push);
+        let n_rep = (c.n_head / c.n_head_kv) as u32;
+        let groups = match HYBRID {
+            true => c.n_head_kv as u32 * (n_rep / n_rep.min(ATTENTION_HEADS)),
+            false => c.n_head_kv as u32,
+        };
+        self.r.dispatch(pipeline, [groups, self.n_split(), b], &push);
     }
 
     fn deltanet(&self, l: usize, d: &DeltaNet, xn: Src) {
