@@ -20,6 +20,16 @@ pub const KQUANT_TACTIC_W32: (u32, u32) = (8, 1);
 pub const MATMUL_TILE_ROWS: u32 = 128;
 const EXPERT_LPR: [u32; 3] = [64, 32, 16];
 
+/// How a matvec reads its input vector.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Input {
+    Plain,
+    /// RMS norm the input on the fly.
+    Norm,
+    /// Read silu(gate) * up.
+    Silu,
+}
+
 pub struct Matvec {
     pipelines: Vec<Pipeline>,
     experts: Vec<(u32, Pipeline)>,
@@ -57,17 +67,23 @@ struct Kind<'a> {
     matmul_type: Option<u32>,
     tactic: (u32, u32),
     lanes: u32,
+    folds: bool,
 }
 
 fn matvec(ctx: &Context, kind: Kind, weights: &[Buffer], a: &Buffer) -> Result<Matvec> {
     let (waves, rows) = kind.tactic;
-    let build = |accum: u32, moe: u32, lpr: u32| -> Result<Pipeline> {
-        let spec = match kind.matmul_type {
+    // The folding kernels also read the norm weights in weights[0].
+    let folds = kind.folds;
+    let build = |accum: u32, moe: u32, lpr: u32, input: Input| -> Result<Pipeline> {
+        let mut spec = match kind.matmul_type {
             Some(ty) if HALF_INPUTS => vec![ty, accum, moe, 1],
             Some(ty) => vec![ty, accum, moe],
             None => vec![waves, accum, rows, moe, lpr],
         };
-        let n_buffers = 4 + kind.dual_view as u32;
+        if folds {
+            spec.push(input as u32);
+        }
+        let n_buffers = 4 + kind.dual_view as u32 + folds as u32;
         let p = ctx.create_pipeline_sets(kind.spirv, n_buffers, kind.push, &spec, weights.len() as u32)?;
         for (i, w) in weights.iter().enumerate() {
             let mut bufs = vec![w];
@@ -75,17 +91,24 @@ fn matvec(ctx: &Context, kind: Kind, weights: &[Buffer], a: &Buffer) -> Result<M
                 bufs.push(w);
             }
             bufs.extend([a, a, a]);
+            if folds {
+                bufs.push(&weights[0]);
+            }
             p.bind_set_buffers(i, &bufs);
         }
         Ok(p)
     };
-    let pipelines = vec![build(0, 0, kind.lanes)?, build(1, 0, kind.lanes)?];
+    let mut pipelines = vec![build(0, 0, kind.lanes, Input::Plain)?, build(1, 0, kind.lanes, Input::Plain)?];
+    if folds {
+        pipelines.push(build(0, 0, kind.lanes, Input::Norm)?);
+        pipelines.push(build(1, 0, kind.lanes, Input::Silu)?);
+    }
     let mut experts = Vec::new();
     match kind.matmul_type {
-        Some(_) => experts.push((0, build(0, 1, 0)?)),
+        Some(_) => experts.push((0, build(0, 1, 0, Input::Plain)?)),
         None => {
             for lpr in EXPERT_LPR.into_iter().filter(|&l| l <= kind.lanes) {
-                experts.push((lpr, build(0, 1, lpr)?));
+                experts.push((lpr, build(0, 1, lpr, Input::Plain)?));
             }
         }
     }
@@ -146,9 +169,11 @@ impl Kernels {
             matmul_type,
             tactic,
             lanes,
+            folds: false,
         };
-        let decode = |w64, w32, dual_view, push, tactic| {
-            matvec(ctx, kind(pick(w64, w32), dual_view, push, None, tactic), weights, a)
+        let decode = |w64, w32, dual_view, push, tactic, folds| {
+            let kind = Kind { folds, ..kind(pick(w64, w32), dual_view, push, None, tactic) };
+            matvec(ctx, kind, weights, a)
         };
         let w0 = &weights[0];
         let mm = (0, 0);
@@ -156,9 +181,9 @@ impl Kernels {
         let matmul = if tensor || !HYBRID { &s::MATMUL } else { &MATMUL_SIMD };
         Ok(Self {
             decode: [
-                decode(&s::MATVEC_Q8_0, &s::MATVEC_Q8_0_W32, true, 36, Q8_0_TACTIC)?,
-                decode(&s::MATVEC_Q4K, &s::MATVEC_Q4K_W32, false, 36, kquant)?,
-                decode(&s::MATVEC_Q6K, &s::MATVEC_Q6K_W32, true, 44, kquant)?,
+                decode(&s::MATVEC_Q8_0, &s::MATVEC_Q8_0_W32, true, 36, Q8_0_TACTIC, HYBRID)?,
+                decode(&s::MATVEC_Q4K, &s::MATVEC_Q4K_W32, false, 36, kquant, false)?,
+                decode(&s::MATVEC_Q6K, &s::MATVEC_Q6K_W32, true, 44, kquant, false)?,
             ],
             batch: [
                 matvec(ctx, kind(matmul, true, 52, Some(0), mm), weights, a)?,
@@ -235,6 +260,23 @@ impl Kernels {
 impl Matvec {
     pub fn pipeline(&self, accum: bool) -> &Pipeline {
         &self.pipelines[accum as usize]
+    }
+
+    /// Whether the decode pipelines can fold a norm or the silu gate into
+    /// their input. Only q8_0 gains: the k-quant kernels slow down more than
+    /// the stage they save.
+    pub fn folds(&self) -> bool {
+        self.pipelines.len() > 2
+    }
+
+    /// The decode pipeline that folds a norm (no accumulate) or the silu
+    /// gate (accumulate) into its input.
+    pub fn folded(&self, input: Input) -> &Pipeline {
+        match input {
+            Input::Norm => &self.pipelines[2],
+            Input::Silu => &self.pipelines[3],
+            Input::Plain => unreachable!("plain input has no folded pipeline"),
+        }
     }
 
     pub fn grouped(&self) -> &Pipeline {

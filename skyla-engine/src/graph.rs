@@ -2,13 +2,17 @@ use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
 use crate::backend::HYBRID;
 use crate::backend::MATMUL_TILE_COLS;
 use crate::gpu::{Context, Recorder, Recording};
-use crate::kernels::{Kernels, DECODE_CHUNK, DECODE_GROUPS};
+use crate::kernels::{Input, Kernels, DECODE_CHUNK, DECODE_GROUPS};
 use crate::weights::{Attention, DeltaNet, LayerWeights, Mixer, QMatrix, Weights};
 use anyhow::Result;
 use skyla_gguf::DType;
 use skyla_ref::Config;
 
 mod moe;
+
+/// A matvec input: the vector, how the kernel reads it, and the offset of the
+/// norm weights or the up vector that it folds in.
+type Src = ((u32, u32), Input, u32);
 
 struct Graph<'a> {
     r: &'a Recorder<'a>,
@@ -21,16 +25,44 @@ struct Graph<'a> {
 
 impl Graph<'_> {
     fn matvec(&self, m: QMatrix, x: (u32, u32), y: (u32, u32), accum: bool, batched: bool) {
+        self.matvec_src(m, (x, Input::Plain, 0), y, accum, batched);
+    }
+
+    fn matvec_src(&self, m: QMatrix, (x, input, aux): Src, y: (u32, u32), accum: bool, batched: bool) {
         let mv = self.k.matvec(m.dtype, batched);
         let groups = m.n_out.div_ceil(mv.rows_per_group);
         let o = m.off;
-        let push = match (batched, m.dtype) {
+        let mut push = match (batched, m.dtype) {
             (true, _) => vec![o[0], o[1], o[2], o[3], x.0, y.0, m.n_in, m.n_out, x.1, y.1, 0, 0, 1],
             (false, DType::Q6K) => vec![o[0], o[1], o[2], o[3], x.0, y.0, m.n_in, m.n_out, 0, 0, 0],
             (false, _) => vec![o[0], o[1], x.0, y.0, m.n_in, m.n_out, 0, 0, 0],
         };
+        let pipeline = match input {
+            Input::Plain => mv.pipeline(accum),
+            _ => {
+                push.extend([aux, self.c.eps.to_bits()]);
+                mv.folded(input)
+            }
+        };
         let cols = if batched { BATCH as u32 / MATMUL_TILE_COLS } else { 1 };
-        self.r.dispatch_set(mv.pipeline(accum), m.buf, [groups, 1, cols], &push);
+        self.r.dispatch_set(pipeline, m.buf, [groups, 1, cols], &push);
+    }
+
+    /// Decode on Metal folds the norms and the silu gate into the matvecs
+    /// that read them when all of them can, which saves their stages.
+    fn folds(&self, ms: &[QMatrix]) -> bool {
+        !self.batched && ms.iter().all(|m| self.k.matvec(m.dtype, false).folds())
+    }
+
+    /// The input of `ms` after the norm with weights `norm`.
+    fn normed(&self, norm: u32, ms: &[QMatrix]) -> Src {
+        let a = self.a;
+        if self.folds(ms) {
+            return ((a.x, a.s_embd), Input::Norm, norm);
+        }
+        self.rmsnorm(a.x, norm, a.n, self.b);
+        self.stage("rmsnorm");
+        (self.input((a.n, a.s_embd), self.c.n_embd, 1), Input::Plain, 0)
     }
 
     fn input(&self, x: (u32, u32), width: usize, per_token: u32) -> (u32, u32) {
@@ -56,12 +88,11 @@ impl Graph<'_> {
         self.r.mark(label);
     }
 
-    fn attention(&self, l: usize, at: &Attention, w: &Weights) {
+    fn attention(&self, l: usize, at: &Attention, w: &Weights, xn: Src) {
         let (a, c, b, bt) = (self.a, self.c, self.b, self.batched);
-        let xn = self.input((a.n, a.s_embd), c.n_embd, 1);
-        self.matvec(at.wq, xn, (a.q, a.s_q), false, bt);
-        self.matvec(at.wk, xn, (a.k, a.s_kv), false, bt);
-        self.matvec(at.wv, xn, (a.v, a.s_kv), false, bt);
+        self.matvec_src(at.wq, xn, (a.q, a.s_q), false, bt);
+        self.matvec_src(at.wk, xn, (a.k, a.s_kv), false, bt);
+        self.matvec_src(at.wv, xn, (a.v, a.s_kv), false, bt);
         self.stage("matvec qkv");
         let heads = (c.n_head + 2 * c.n_head_kv) as u32;
         let push = [
@@ -165,18 +196,17 @@ impl Graph<'_> {
             .dispatch(pipeline, [c.n_head_kv as u32, self.n_split(), b], &push);
     }
 
-    fn deltanet(&self, l: usize, d: &DeltaNet) {
+    fn deltanet(&self, l: usize, d: &DeltaNet, xn: Src) {
         let (a, c, bt) = (self.a, self.c, self.batched);
         let (Some(s), Some(m), Some(conv), Some(net), Some(norm)) =
             (&c.ssm, &a.ssm, &self.k.ssm_conv, &self.k.deltanet, &self.k.ssm_norm)
         else {
             unreachable!("recurrent layer without linear attention kernels");
         };
-        let xn = self.input((a.n, a.s_embd), c.n_embd, 1);
-        self.matvec(d.qkv, xn, (m.qkv, m.s_qkv), false, bt);
-        self.matvec(d.z, xn, (m.z, m.s_z), false, bt);
-        self.matvec(d.alpha, xn, (m.alpha, m.s_ab), false, bt);
-        self.matvec(d.beta, xn, (m.beta, m.s_ab), false, bt);
+        self.matvec_src(d.qkv, xn, (m.qkv, m.s_qkv), false, bt);
+        self.matvec_src(d.z, xn, (m.z, m.s_z), false, bt);
+        self.matvec_src(d.alpha, xn, (m.alpha, m.s_ab), false, bt);
+        self.matvec_src(d.beta, xn, (m.beta, m.s_ab), false, bt);
         self.stage("matvec qkvz");
         let (conv_state, state) = m.states[l];
         let channels = s.channels() as u32;
@@ -211,29 +241,38 @@ impl Graph<'_> {
     fn layer(&self, l: usize, lw: &LayerWeights, w: &Weights) {
         let (a, c, b, bt) = (self.a, self.c, self.b, self.batched);
         let emb = |off| (off, a.s_embd);
-        self.rmsnorm(a.x, lw.attn_norm, a.n, b);
-        self.stage("rmsnorm");
         match &lw.mixer {
-            Mixer::Attention(at) => self.attention(l, at, w),
-            Mixer::DeltaNet(d) => self.deltanet(l, d),
+            Mixer::Attention(at) => {
+                let xn = self.normed(lw.attn_norm, &[at.wq, at.wk, at.wv]);
+                self.attention(l, at, w, xn)
+            }
+            Mixer::DeltaNet(d) => {
+                let xn = self.normed(lw.attn_norm, &[d.qkv, d.z, d.alpha, d.beta]);
+                self.deltanet(l, d, xn)
+            }
         }
 
-        self.rmsnorm(a.x, lw.ffn_norm, a.n, b);
-        self.stage("rmsnorm");
         if let Some(router) = lw.router {
+            self.rmsnorm(a.x, lw.ffn_norm, a.n, b);
+            self.stage("rmsnorm");
             self.moe(lw, router);
             return;
         }
-        let xn = self.input(emb(a.n), c.n_embd, 1);
-        self.matvec(lw.gate, xn, (a.gate, a.s_ff), false, bt);
-        self.matvec(lw.up, xn, (a.up, a.s_ff), false, bt);
+        let xn = self.normed(lw.ffn_norm, &[lw.gate, lw.up]);
+        self.matvec_src(lw.gate, xn, (a.gate, a.s_ff), false, bt);
+        self.matvec_src(lw.up, xn, (a.up, a.s_ff), false, bt);
         self.stage("matvec gate+up");
         let n_ff = c.n_ff as u32;
-        let push = [a.gate, a.up, n_ff, a.s_ff];
-        self.r.dispatch(&self.k.silu, [n_ff.div_ceil(256), b, 1], &push);
-        self.stage("silu");
-        let xg = self.input((a.gate, a.s_ff), c.n_ff, 1);
-        self.matvec(lw.down, xg, emb(a.x), true, bt);
+        let xg = match self.folds(&[lw.down]) {
+            true => ((a.gate, a.s_ff), Input::Silu, a.up),
+            false => {
+                let push = [a.gate, a.up, n_ff, a.s_ff];
+                self.r.dispatch(&self.k.silu, [n_ff.div_ceil(256), b, 1], &push);
+                self.stage("silu");
+                (self.input((a.gate, a.s_ff), c.n_ff, 1), Input::Plain, 0)
+            }
+        };
+        self.matvec_src(lw.down, xg, emb(a.x), true, bt);
         self.stage("matvec down");
     }
 }
@@ -278,9 +317,15 @@ pub fn record(
             }
             false => a.x,
         };
-        g.rmsnorm(src, w.out_norm, a.last, 1);
-        g.stage("rmsnorm");
-        g.matvec(w.output, (a.last, 0), (a.logits, 0), false, false);
+        let x = match k.matvec(w.output.dtype, false).folds() {
+            true => ((src, 0), Input::Norm, w.out_norm),
+            false => {
+                g.rmsnorm(src, w.out_norm, a.last, 1);
+                g.stage("rmsnorm");
+                ((a.last, 0), Input::Plain, 0)
+            }
+        };
+        g.matvec_src(w.output, x, (a.logits, 0), false, false);
         r.host_barrier();
         r.mark("matvec output");
     })
