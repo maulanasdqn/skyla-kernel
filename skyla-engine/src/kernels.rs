@@ -98,7 +98,10 @@ fn matvec(ctx: &Context, kind: Kind, weights: &[Buffer], a: &Buffer) -> Result<M
         }
         Ok(p)
     };
-    let mut pipelines = vec![build(0, 0, kind.lanes, Input::Plain)?, build(1, 0, kind.lanes, Input::Plain)?];
+    let mut pipelines = vec![
+        build(0, 0, kind.lanes, Input::Plain)?,
+        build(1, 0, kind.lanes, Input::Plain)?,
+    ];
     if folds {
         pipelines.push(build(0, 0, kind.lanes, Input::Norm)?);
         pipelines.push(build(1, 0, kind.lanes, Input::Silu)?);
@@ -172,7 +175,10 @@ impl Kernels {
             folds: false,
         };
         let decode = |w64, w32, dual_view, push, tactic, folds| {
-            let kind = Kind { folds, ..kind(pick(w64, w32), dual_view, push, None, tactic) };
+            let kind = Kind {
+                folds,
+                ..kind(pick(w64, w32), dual_view, push, None, tactic)
+            };
             matvec(ctx, kind, weights, a)
         };
         let w0 = &weights[0];
