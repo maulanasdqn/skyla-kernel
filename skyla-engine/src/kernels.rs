@@ -211,9 +211,9 @@ impl Kernels {
             )?,
             merge: build(&s::ATTENTION_MERGE, &[a, a], 24, &[head_dim, gated])?,
             prefill: match (head_dim, k8) {
-                _ if !HYBRID || !matches!(n_rep, 1 | 2 | 4) => None,
+                _ if !HYBRID || !matches!(n_rep, 1 | 2 | 4 | 8) => None,
                 (128 | 256, _) if tensor => Some((&ATTENTION_TENSOR, 8192 / head_dim, 512)),
-                (128, _) => Some((&ATTENTION_PREFILL, 32, 256)),
+                (128, _) if n_rep <= 4 => Some((&ATTENTION_PREFILL, 32, 256)),
                 _ => None,
             }
             .map(|(shader, rows, chunk)| {

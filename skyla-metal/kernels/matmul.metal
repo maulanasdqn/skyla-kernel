@@ -141,7 +141,7 @@ kernel void matmul(
 {
     constexpr uint WS_BYTES = TM * PAD * 4;
     constexpr uint XS_BYTES = TN * XK * 2;
-    constexpr uint STAGE_BYTES = TM * TN * 4;
+    constexpr uint STAGE_BYTES = MOE ? TM * TN * 4 : 0;
     constexpr uint SMEM_BYTES = WS_BYTES + XS_BYTES > STAGE_BYTES ? WS_BYTES + XS_BYTES : STAGE_BYTES;
     threadgroup uchar smem[SMEM_BYTES];
     threadgroup half2 *ws = (threadgroup half2 *)smem;
@@ -204,6 +204,25 @@ kernel void matmul(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    // Dense outputs go straight from the accumulator, as (token, row) pairs.
+    // The expert outputs are staged, so the scattered tokens are written
+    // one row at a time.
+    if (!MOE) {
+        #pragma unroll
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                auto idx = acc.get_multidimensional_index(i);
+                uint tok = idx[0];
+                uint row = row0 + idx[1];
+                if (row < p.n_out && tok < n_tok) {
+                    uint o = p.y_off + (col0 + tok) * p.y_stride + row;
+                    y[o] = ACCUM ? y[o] + acc[i] : acc[i];
+                }
+            }
+        }
+        return;
+    }
+
     threadgroup float *stage = (threadgroup float *)smem;
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tc(stage, dextents<int32_t, 2>(TN, TM), array<int32_t, 2>{1, int(TN)});
     acc.store(tc);
@@ -214,8 +233,7 @@ kernel void matmul(
         uint lr_out = i % TM;
         uint row = row0 + lr_out;
         if (row < p.n_out && tok < n_tok) {
-            uint yr = MOE ? ctl[list + tok] : col0 + tok;
-            uint o = p.y_off + yr * p.y_stride + row;
+            uint o = p.y_off + ctl[list + tok] * p.y_stride + row;
             float v = stage[lr_out * TN + tok];
             y[o] = ACCUM ? y[o] + v : v;
         }

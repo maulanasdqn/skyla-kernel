@@ -34,8 +34,9 @@ constant uint Q_HEAD = SPEC_5;
 constant uint EL = HEAD_DIM / LANES;
 constant uint NV = EL / 4;
 constant uint PART = HEAD_DIM + 2;
-// Keys loaded before use. Two keep the N_REP q and acc arrays in registers.
-constant uint UNROLL = 2;
+// Keys loaded before use. Two keep the q and acc arrays of up to four heads
+// in registers; eight heads need four keys in flight to hide the loads.
+constant uint UNROLL = N_REP >= 8 ? 4 : 2;
 
 // A zero chunk sizes the key splits at run time (decode): the positions are
 // spread over all n_split splits, which the engine sets to fill the GPU.
@@ -83,8 +84,12 @@ static inline void load(
     }
 }
 
-// A shuffle butterfly; simd_sum is slower here on Apple GPUs.
+// Up to four heads, a shuffle butterfly is faster than simd_sum, which
+// eight heads prefer.
 static inline float lane_sum(float v) {
+    if (N_REP >= 8) {
+        return simd_sum(v);
+    }
     for (ushort d = 1; d < LANES; d *= 2) {
         v += simd_shuffle_xor(v, d);
     }
