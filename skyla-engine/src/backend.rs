@@ -18,15 +18,14 @@ mod selected {
     pub const MOE_TILE_COLS: u32 = 32;
     pub const HALF_INPUTS: bool = true;
     pub const HYBRID: bool = true;
+    pub const NO_TENSOR_ENV: &str = "SKYLA_NO_TENSOR";
 
     pub fn has_tensor_units(ctx: &gpu::Context) -> bool {
-        std::env::var_os(super::NO_TENSOR_ENV).is_none() && ctx.has_tensor_units()
+        std::env::var_os(NO_TENSOR_ENV).is_none() && ctx.has_tensor_units()
     }
 }
 
 pub use selected::*;
-
-pub const NO_TENSOR_ENV: &str = "SKYLA_NO_TENSOR";
 
 pub const MATMUL_SIMD: skyla_shaders::Shader = skyla_shaders::Shader {
     name: "matmul_simd",
