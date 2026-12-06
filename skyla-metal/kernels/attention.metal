@@ -33,6 +33,8 @@ constant uint Q_HEAD = SPEC_5;
 constant uint E = HEAD_DIM / LANES;
 constant uint NV = E / 4;
 constant uint PART = HEAD_DIM + 2;
+// Keys loaded before any of them is used, so that the loads overlap.
+constant uint UNROLL = 4;
 
 // A zero chunk sizes the key splits at run time (decode): the positions are
 // spread over all n_split splits, which the engine sets to fill the GPU.
@@ -77,8 +79,7 @@ static inline void load(
     }
     float s = float(kvs[scales + (kvh * p.ctx + i) * (HEAD_DIM / 32) + lane * E / 32]);
     for (uint n = 0; n < NV; n++) {
-        uint b = cache + at * 2 + 4 * n;
-        v[n] = float4(kv8[b], kv8[b + 1], kv8[b + 2], kv8[b + 3]) * s;
+        v[n] = float4(*(const device char4 *)(kv8 + cache + at * 2 + 4 * n)) * s;
     }
 }
 
@@ -119,23 +120,36 @@ kernel void attention(
     }
 
     uint end = min(split * chunk + chunk, n_pos);
-    for (uint i = split * chunk; i < end; i++) {
-        float4 k[NV];
-        float4 v[NV];
-        load(k, kv, kv8, kvs, p, K_Q8, p.kc_off, p.ks_off, i, kvh, lane);
-        load(v, kv, kv8, kvs, p, V_Q8, p.vc_off, p.vs_off, i, kvh, lane);
+    for (uint i0 = split * chunk; i0 < end; i0 += UNROLL) {
+        float4 k[UNROLL][NV];
+        float4 v[UNROLL][NV];
+        for (uint u = 0; u < UNROLL; u++) {
+            uint i = min(i0 + u, end - 1);
+            load(k[u], kv, kv8, kvs, p, K_Q8, p.kc_off, p.ks_off, i, kvh, lane);
+            load(v[u], kv, kv8, kvs, p, V_Q8, p.vc_off, p.vs_off, i, kvh, lane);
+        }
         for (uint j = 0; j < N_REP; j++) {
-            float d = 0.0f;
-            for (uint n = 0; n < NV; n++) {
-                d += dot(q[j][n], k[n]);
+            float s[UNROLL];
+            float mn = m[j];
+            for (uint u = 0; u < UNROLL; u++) {
+                float d = 0.0f;
+                for (uint n = 0; n < NV; n++) {
+                    d += dot(q[j][n], k[u][n]);
+                }
+                s[u] = i0 + u < end ? simd_sum(d) : -INFINITY;
+                mn = max(mn, s[u]);
             }
-            float s = simd_sum(d);
-            float mn = max(m[j], s);
             float c = exp(m[j] - mn);
-            float e = exp(s - mn);
-            l[j] = l[j] * c + e;
+            l[j] *= c;
             for (uint n = 0; n < NV; n++) {
-                acc[j][n] = acc[j][n] * c + e * v[n];
+                acc[j][n] *= c;
+            }
+            for (uint u = 0; u < UNROLL; u++) {
+                float e = exp(s[u] - mn);
+                l[j] += e;
+                for (uint n = 0; n < NV; n++) {
+                    acc[j][n] += e * v[u][n];
+                }
             }
             m[j] = mn;
         }

@@ -58,6 +58,30 @@ static inline float block_max(float v) {
     return v;
 }
 
+// With q8 keys, q and k both get the same orthonormal Hadamard transform over
+// the head. q.k does not change, but the outlier channels spread over all the
+// blocks, so the 8-bit keys lose much less.
+static inline void hadamard(thread float *x, uint t) {
+    for (uint d = 1; d < E; d *= 2) {
+        for (uint k = 0; k < E; k++) {
+            if ((k & d) == 0) {
+                float x0 = x[k];
+                x[k] = x0 + x[k + d];
+                x[k + d] = x0 - x[k + d];
+            }
+        }
+    }
+    for (ushort d = 1; d < LANES; d *= 2) {
+        for (uint k = 0; k < E; k++) {
+            float y = simd_shuffle_xor(x[k], d);
+            x[k] = (t & d) != 0 ? y - x[k] : x[k] + y;
+        }
+    }
+    for (uint k = 0; k < E; k++) {
+        x[k] *= rsqrt(float(HEAD_DIM));
+    }
+}
+
 static inline void store(
     device half *kv,
     device char *kv8,
@@ -132,6 +156,9 @@ kernel void qkv_prep(
         float x1 = x[k + ROT_K];
         x[k] = x0 * c - x1 * s;
         x[k + ROT_K] = x0 * s + x1 * c;
+    }
+    if (K_Q8) {
+        hadamard(x, t);
     }
 
     for (uint k = 0; k < E; k++) {

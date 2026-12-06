@@ -22,6 +22,7 @@ using namespace metal;
 #define SPEC_5 128
 #endif
 constant uint N_REP = SPEC_0;
+constant bool K_Q8 = (SPEC_1) != 0;
 constant bool V_Q8 = (SPEC_2) != 0;
 constant bool GATED = (SPEC_3) != 0;
 constant uint CHUNK = SPEC_4;
@@ -56,6 +57,30 @@ struct Push {
 using TgHalf = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
 using TgFloat = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>;
 using DevHalf = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+
+// Stages KT cache rows from row0 as half, with zeros past the n valid ones.
+static inline void stage(
+    threadgroup half *dst,
+    const device half *kv,
+    const device char *kv8,
+    const device half *kvs,
+    bool q8, uint cache, uint scales, uint row0, uint n, uint t)
+{
+    for (uint e4 = t; e4 < KT * D / 4; e4 += NT) {
+        uint r = e4 / (D / 4);
+        half4 x = half4(0.0h);
+        if (r < n) {
+            uint at = row0 * D + e4 * 4;
+            if (q8) {
+                char4 b = *(const device char4 *)(kv8 + cache + at);
+                x = half4(b) * kvs[scales + (row0 + r) * (D / 32) + (e4 * 4 % D) / 32];
+            } else {
+                x = *(const device half4 *)(kv + cache + at);
+            }
+        }
+        ((threadgroup half4 *)dst)[e4] = x;
+    }
+}
 
 // Flash attention for a block of prompt tokens on the matrix units. One
 // threadgroup takes ROWS query rows (QT tokens of the N_REP heads that share
@@ -133,25 +158,21 @@ kernel void attention_tensor(
     for (uint i0 = from; i0 < to; i0 += KT) {
         uint n = min(KT, to - i0);
         uint row0 = kvh * p.ctx + i0;
-        for (uint e4 = t; e4 < KT * D / 4; e4 += NT) {
-            uint vr = e4 / (D / 4);
-            half4 x = half4(0.0h);
-            if (vr < n) {
-                uint at = row0 * D + e4 * 4;
-                if (V_Q8) {
-                    char4 b = *(const device char4 *)(kv8 + p.vc_off + at);
-                    x = half4(b) * kvs[p.vs_off + (row0 + vr) * (D / 32) + (e4 * 4 % D) / 32];
-                } else {
-                    x = *(const device half4 *)(kv + p.vc_off + at);
-                }
-            }
-            ((threadgroup half4 *)vs)[e4] = x;
+        // q8 keys go through vs as half before the values do.
+        if (K_Q8) {
+            stage(vs, kv, kv8, kvs, true, p.kc_off, p.ks_off, row0, n, t);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            qk.run(tq, tv, ts);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        stage(vs, kv, kv8, kvs, V_Q8, p.vc_off, p.vs_off, row0, n, t);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        DevHalf tk(kv + p.kc_off + row0 * D, dextents<int32_t, 2>(D, n), array<int32_t, 2>{1, int(D)});
-        qk.run(tq, tk, ts);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!K_Q8) {
+            DevHalf tk(kv + p.kc_off + row0 * D, dextents<int32_t, 2>(D, n), array<int32_t, 2>{1, int(D)});
+            qk.run(tq, tk, ts);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
         float x[COLS];
         bool ok[COLS];
