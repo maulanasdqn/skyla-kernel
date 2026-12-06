@@ -1,5 +1,9 @@
 # Skyla Kernel roadmap
 
+NOTE: This file is a record of the work. The project started with Vulkan kernels for an AMD Vega 8 laptop GPU.
+Since December 2026, Skyla Kernel supports only Apple GPUs through Metal.
+The Vulkan backend and the GLSL kernels are removed. The Vega sections below stay as a record of the measurements.
+
 Skyla applies the [Netra Kernel](https://github.com/NetraRuntime/netra-kernel) idea —
 compile for the exact serving contract, launch only specialized kernels — to a single
 consumer machine instead of a datacenter GPU.

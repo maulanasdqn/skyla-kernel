@@ -23,7 +23,6 @@ const TENSOR_OS: NSOperatingSystemVersion = NSOperatingSystemVersion {
 pub struct Context {
     pub(crate) device: Retained<Device>,
     pub(crate) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    pub subgroup_size: u32,
     pub max_allocation_size: u64,
     states: RefCell<HashMap<(&'static str, Vec<u32>), State>>,
     pub(crate) event: Retained<ProtocolObject<dyn MTLEvent>>,
@@ -41,7 +40,6 @@ impl Context {
         Ok(Self {
             device,
             queue,
-            subgroup_size: 32,
             max_allocation_size,
             states: RefCell::new(HashMap::new()),
             event,
@@ -76,7 +74,7 @@ impl Context {
         if let Some(s) = self.states.borrow().get(&key) {
             return Ok(s.clone());
         }
-        let body = skyla_shaders_msl(name)?;
+        let body = kernel_source(name)?;
         let mut source = String::from("#define LANES 32\n");
         for (i, v) in spec.iter().enumerate() {
             source.push_str(&format!("#define SPEC_{i} {v}\n"));
@@ -104,6 +102,6 @@ impl Context {
     }
 }
 
-fn skyla_shaders_msl(name: &str) -> Result<&'static str> {
+fn kernel_source(name: &str) -> Result<&'static str> {
     crate::kernels::source(name).ok_or_else(|| anyhow!("no Metal kernel for {name}"))
 }

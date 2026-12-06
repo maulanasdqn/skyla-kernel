@@ -1,6 +1,6 @@
 [package]
 name = "skyla-engine"
-description = "Skyla decode engine: packed weights, static arena and a replayed Vulkan command buffer"
+description = "Skyla inference engine for Apple GPUs: packed weights, a static arena and a replayed Metal command buffer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,18 +8,5 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 skyla-gguf.workspace = true
+skyla-metal.workspace = true
 skyla-ref.workspace = true
-skyla-shaders.workspace = true
-
-[features]
-vulkan = []
-
-[target.'cfg(not(target_vendor = "apple"))'.dependencies]
-skyla-vk.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-skyla-metal.workspace = true
-skyla-vk.workspace = true
-
-[target.'cfg(target_os = "ios")'.dependencies]
-skyla-metal.workspace = true

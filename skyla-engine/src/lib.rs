@@ -1,5 +1,4 @@
 mod arena;
-mod backend;
 mod engine;
 mod graph;
 mod kernels;
@@ -11,4 +10,4 @@ mod weights;
 pub use engine::Engine;
 pub use kv::KvPrecision;
 
-use backend::gpu;
+use skyla_metal as gpu;

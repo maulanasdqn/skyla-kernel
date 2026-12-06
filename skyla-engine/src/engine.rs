@@ -1,5 +1,4 @@
 use crate::arena::{Arena, BATCH};
-use crate::backend::HYBRID;
 use crate::gpu::{Context, Recording};
 use crate::graph::{self, Mode};
 use crate::kernels::Kernels;
@@ -24,8 +23,6 @@ pub struct Engine<'g> {
 impl<'g> Engine<'g> {
     pub fn new(g: &'g Gguf, max_ctx: usize, kv: KvPrecision, profile: bool) -> Result<Self> {
         let config = Config::from_gguf(g)?;
-        let plain = config.head_dim == 128 && !config.attn_gate && config.ssm.is_none();
-        ensure!(plain || HYBRID, "this model needs the Metal backend");
         ensure!(
             matches!(config.head_dim, 128 | 256) && config.n_rot % 64 == 0 && config.n_rot <= config.head_dim,
             "no attention kernels for head_dim {} with {} rotary dims",

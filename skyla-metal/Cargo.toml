@@ -11,4 +11,3 @@ anyhow.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-metal.workspace = true
-skyla-shaders.workspace = true

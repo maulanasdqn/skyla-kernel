@@ -2,7 +2,6 @@ use crate::buffer::Raw;
 use crate::context::State;
 use crate::{Buffer, Context};
 use anyhow::Result;
-use skyla_shaders::Shader;
 use std::cell::RefCell;
 
 pub struct Pipeline {
@@ -24,21 +23,16 @@ fn threads(name: &str, spec: &[u32]) -> [u32; 3] {
 }
 
 impl Context {
-    pub fn create_pipeline(&self, shader: &Shader, n_buffers: u32, push_size: u32, spec: &[u32]) -> Result<Pipeline> {
-        self.create_pipeline_sets(shader, n_buffers, push_size, spec, 1)
+    /// A pipeline for the kernel `name` with one set of buffer bindings.
+    pub fn create_pipeline(&self, name: &'static str, spec: &[u32]) -> Result<Pipeline> {
+        self.create_pipeline_sets(name, spec, 1)
     }
 
-    pub fn create_pipeline_sets(
-        &self,
-        shader: &Shader,
-        _n_buffers: u32,
-        _push_size: u32,
-        spec: &[u32],
-        n_sets: u32,
-    ) -> Result<Pipeline> {
+    /// A pipeline for the kernel `name` with `n_sets` sets of buffer bindings.
+    pub fn create_pipeline_sets(&self, name: &'static str, spec: &[u32], n_sets: u32) -> Result<Pipeline> {
         Ok(Pipeline {
-            state: self.state(shader.name, spec)?,
-            threads: threads(shader.name, spec),
+            state: self.state(name, spec)?,
+            threads: threads(name, spec),
             sets: RefCell::new(vec![Vec::new(); n_sets as usize]),
         })
     }

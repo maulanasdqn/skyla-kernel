@@ -1,8 +1,6 @@
 use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
-use crate::backend::HYBRID;
-use crate::backend::MATMUL_TILE_COLS;
 use crate::gpu::{Context, Recorder, Recording};
-use crate::kernels::{Input, Kernels, ATTENTION_HEADS, DECODE_CHUNK, DECODE_GROUPS};
+use crate::kernels::{Input, Kernels, ATTENTION_HEADS, DECODE_CHUNK, DECODE_GROUPS, MATMUL_TILE_COLS};
 use crate::weights::{Attention, DeltaNet, LayerWeights, Mixer, QMatrix, Weights};
 use anyhow::Result;
 use skyla_gguf::DType;
@@ -66,9 +64,10 @@ impl Graph<'_> {
     }
 
     fn input(&self, x: (u32, u32), width: usize, per_token: u32) -> (u32, u32) {
-        let Some(p) = self.k.to_half.as_ref().filter(|_| self.batched) else {
+        if !self.batched {
             return x;
-        };
+        }
+        let p = &self.k.to_half;
         let (dst, stride) = (2 * self.a.half, width.next_multiple_of(64) as u32);
         let push = [x.0, dst, width as u32, x.1, stride, per_token];
         let rows = BATCH as u32 * per_token;
@@ -151,10 +150,7 @@ impl Graph<'_> {
             }
         };
         self.stage("attention");
-        let mut push = vec![a.part, a.attn, self.n_split(), chunk, a.s_part, a.s_attn];
-        if HYBRID {
-            push.extend([a.q, a.s_q]);
-        }
+        let push = [a.part, a.attn, self.n_split(), chunk, a.s_part, a.s_attn, a.q, a.s_q];
         self.r.dispatch(&self.k.merge, [c.n_head as u32, b, 1], &push);
         self.stage("attention merge");
         let xa = self.input((a.attn, a.s_attn), c.n_head * c.head_dim, 1);
@@ -165,9 +161,9 @@ impl Graph<'_> {
     /// The key splits of split attention. Decode with a run-time chunk uses
     /// enough splits for DECODE_GROUPS simdgroups over all KV heads.
     fn n_split(&self) -> u32 {
-        match (self.batched, DECODE_CHUNK) {
-            (false, 0) => self.a.n_split.min(DECODE_GROUPS / self.c.n_head_kv as u32).max(1),
-            _ => self.a.n_split,
+        match self.batched {
+            false => self.a.n_split.min(DECODE_GROUPS / self.c.n_head_kv as u32).max(1),
+            true => self.a.n_split,
         }
     }
 
@@ -193,10 +189,7 @@ impl Graph<'_> {
             &self.k.decode_attention
         };
         let n_rep = (c.n_head / c.n_head_kv) as u32;
-        let groups = match HYBRID {
-            true => c.n_head_kv as u32 * (n_rep / n_rep.min(ATTENTION_HEADS)),
-            false => c.n_head_kv as u32,
-        };
+        let groups = c.n_head_kv as u32 * (n_rep / n_rep.min(ATTENTION_HEADS));
         self.r.dispatch(pipeline, [groups, self.n_split(), b], &push);
     }
 

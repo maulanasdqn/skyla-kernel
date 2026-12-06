@@ -1,6 +1,6 @@
 use super::Graph;
 use crate::arena::BATCH;
-use crate::backend::MOE_TILE_COLS;
+use crate::kernels::MOE_TILE_COLS;
 use crate::weights::{LayerWeights, QMatrix};
 use skyla_gguf::DType;
 

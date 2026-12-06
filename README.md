@@ -1,285 +1,164 @@
 # Skyla Kernel
 
-**Ahead-of-time LLM inference kernels for laptop GPUs: an AMD Vega 8 iGPU and the Apple M5.**
+Skyla Kernel runs large language models (LLMs) on the GPU of a Mac with Apple silicon.
+It uses Metal only.
 
-Skyla runs DeepSeek-R1-0528-Qwen3-8B on a Ryzen 7 7730U laptop with no discrete GPU,
-**1.9× faster than llama.cpp at generation and 1.7× faster at prompt processing** on the
-same hardware, and checks every kernel against a plain CPU reference. On an Apple M5
-MacBook it runs on a native Metal backend that multiplies on the GPU's neural accelerators:
-**26.6 tok/s generation and 509 tok/s prompt processing** on the same 8B model, within 9% of
-MLX at generation.
-
-It applies the idea behind [Netra Kernel](https://github.com/NetraRuntime/netra-kernel),
-compile for the exact serving contract and launch only specialized kernels, to a consumer
-laptop instead of a datacenter GPU. ROCm does not support the Vega, so its kernels are
-Vulkan compute shaders; on Apple silicon every kernel has a Metal twin. Both are specialized
-at pipeline creation and chosen by measurement on the target device.
+Skyla compiles a specialized kernel for each model shape when the model loads.
+It records each forward pass once and replays it for each token.
+A plain CPU reference checks the output of each GPU kernel.
 
 ## Results
 
-### ASUS Vivobook (AMD Vega 8)
+The machine is an Apple M5 MacBook with a 10-core GPU and 16 GB of unified memory.
+Each run uses a 512-token prompt and 128 generated tokens, after one warm-up run.
+All values are tokens per second (tok/s).
 
-DeepSeek-R1-0528-Qwen3-8B (Josiefied abliterated v1, Q4_K_M, 4.68 GiB), batch size 1,
-Windows 11, AMD driver 23.19, against llama.cpp b12032 on the same laptop:
+| Model | Format | Size | Generation | Prompt |
+|---|---|---:|---:|---:|
+| Qwen3-0.6B | Q8_0 | 0.6 GB | 175 | 5 615 |
+| Qwen3.5-0.8B | Q8_0 | 0.8 GB | 145 | 4 738 |
+| Qwen3-4B-Instruct-2507 | Q4_K_M | 2.3 GB | 49.5 | 1 006 |
+| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 4.7 GB | 27.1 | 546 |
+| Qwen3.5-9B | Q4_K_M | 5.8 GB | 25.0 | 538 |
+| Qwen3-30B-A3B-Instruct-2507 REAP-15B (MoE) | Q4_K_M | 9.1 GB | 55.6 | 628 |
 
-| | Skyla | llama.cpp Vulkan | llama.cpp CPU |
-|---|---:|---:|---:|
-| Generation (tok/s) | **7.6** | 4.0 | 4.2 |
-| Prompt processing (tok/s) | **60** | 35.6 | 34.0 |
-| Default context | 16 384 tokens | | |
+MoE means mixture of experts. The 30B model uses 8 of its 128 experts for each token.
 
-Other models on the same laptop (Skyla, 256-token prompt):
+Memory bandwidth sets the generation speed. The weight kernels read 120 to 150 GB/s.
+`skyla bench-bw` measures 134 to 136 GB/s on this machine.
 
-| Model | Size | Generation | Prompt processing | Notes |
-|---|---:|---:|---:|---|
-| Qwen3-30B-A3B-Instruct-2507 (Q4_K_M, MoE) | 17.3 GB | 14.1 tok/s | 95 tok/s | 128 experts, 8 active; best quality per token on this laptop |
-| Qwen3-4B-Instruct-2507 (Q4_K_M) | 2.3 GB | 12.0 tok/s | 118 tok/s | No thinking; good for fast role-play and game characters |
-| DeepSeek-R1-0528-Qwen3-8B (Q4_K_M) | 4.7 GB | 7.6 tok/s | 60 tok/s | Reasoning model; writes a `<think>` section first |
-| Qwen3-0.6B (Q8_0) | 0.6 GB | 55 tok/s | 686 tok/s | Development model (llama.cpp: 44.5 / 436) |
+Compared with MLX 0.32 on the same machine (earlier measurement, 4-bit and 8-bit MLX weights):
 
-Generation is bound by memory bandwidth. The weight kernels read at 36–38 GB/s against a
-measured ~40 GB/s roofline, so Skyla runs at about 95% of what this memory system can
-deliver for a 5 GB model.
+| Model | Generation, Skyla | Generation, MLX | Prompt, Skyla | Prompt, MLX |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B | 175 | 167 | 5 615 | 8 065 |
+| Qwen3-4B-Instruct-2507 | 49.5 | 51.9 | 1 006 | 1 363 |
+| DeepSeek-R1-0528-Qwen3-8B | 27.1 | 28.9 | 546 | 737 |
+| Qwen3-30B-A3B REAP-15B | 55.6 | 61.2 | 628 | 1 119 |
 
-### Apple M5
+Q4_K_M keeps the output head and part of each `down` matrix in 6.5-bit Q6_K.
+MLX uses 4.5-bit weights for all matrices. This difference is most of the gap at generation.
 
-macOS 27 on an Apple M5 (10-core GPU, 16 GB unified memory), native Metal backend,
-against MLX 0.32 (`mlx_lm.benchmark`) on the same models: 512-token prompt, 128
-generated tokens, both warmed up, interleaved runs after a cool-down:
+## Requirements
 
-| Model | Size | Generation, Skyla | Generation, MLX | Prompt, Skyla | Prompt, MLX |
-|---|---:|---:|---:|---:|---:|
-| Qwen3-0.6B (Q8_0 / MLX 8-bit) | 0.6 GB | **160** | 167 | **4 134** | 8 065 |
-| Qwen3-4B-Instruct-2507 (Q4_K_M / MLX 4-bit) | 2.3 GB | **47.4** | 51.9 | **889** | 1 363 |
-| DeepSeek-R1-0528-Qwen3-8B (Q4_K_M / MLX 4-bit) | 4.7 GB | **26.6** | 28.9 | **509** | 737 |
-| Qwen3-30B-A3B-Instruct-2507 REAP-15B, MoE (Q4_K_M / MLX 4-bit) | 9.1 GB | **54.3** | 61.2 | **553** | 1 119 |
+- A Mac with Apple silicon. We tune and test Skyla on the M5.
+- macOS 26 or later for the Metal 4 tensor units. Prompt processing uses them.
+- [Rust](https://rustup.rs/), stable.
 
-The Skyla 4B run uses the abliterated (uncensored) build of the same model, with identical
-shapes; both 8B runs use the same Josiefied abliterated weights. All figures are tok/s.
-The same build through MoltenVK reached 24.0 / 178 tok/s on R1-8B, so the Metal backend is
-1.1× faster at generation and 2.9× at prompt processing.
+Skyla compiles its Metal kernels from source when a model loads. You do not need Xcode.
 
-- **Generation** is bound by memory bandwidth. R1-8B reads its weights at ~127 GB/s
-  against 134 GB/s measured by `skyla bench-bw`. The 4–11% gap to MLX is roughly the size
-  difference between Q4_K_M, which keeps the output head and part of `down` in 6.5-bit
-  Q6_K, and MLX's uniform 4.5-bit weights.
-- **Prompt processing** multiplies on the M5's neural accelerators through the Metal 4
-  `matmul2d` tensor op, which more than doubled it over `simdgroup_matrix`, and reads its
-  activations as f16. It is at 51–69% of MLX for dense models and 49% for MoE, where each
-  expert sees only ~16 tokens of a 128-token chunk.
-
-These four models and Qwen3-0.6B Q4_K_M match the CPU reference with no top-1
-disagreements (worst logit error 0.08–0.50 with the default `--kv v8`).
-
-Qwen3.5 (`qwen35`, Metal only) mixes Gated DeltaNet linear attention with gated full
-attention on every fourth layer. DeepSeek-V4-Pro-Qwen3.5-9B (Q4_K_M, 5.8 GB) runs at about
-21 tok/s generation and 443 tok/s prompt processing on a warmed 420-token prompt, and
-matches llama.cpp token for token on a 185-token prompt; Qwen3.5-0.8B matches the CPU
-reference with no top-1 disagreements.
-
-## Target machines
-
-| | ASUS Vivobook M1405YA (primary) | MacBook with Apple M5 |
-|---|---|---|
-| OS | Windows 11, AMD driver 23.19 | macOS 27 |
-| Backend | Vulkan 1.3 | Metal 4 (Vulkan through MoltenVK with `--features vulkan`) |
-| CPU | Ryzen 7 7730U (Zen 3, 8 cores, AVX2) | Apple M5 |
-| GPU | Radeon Vega 8 iGPU (`gfx90c`, 8 CU, wave64, 32 KiB LDS) | Apple M5 10-core GPU (32-lane SIMD groups, 32 KiB threadgroup memory, neural accelerator per core) |
-| Memory | 40 GB DDR4-3200 shared by CPU and GPU (8 + 32 GB modules) | 16 GB unified memory, 134 GB/s measured GPU read |
-| Largest buffer | ~2 GiB allocation | 4 GiB (kept for 32-bit indexing) |
-
-The Vega has FP16 arithmetic and 8/16-bit storage, but no int8 dot product and no matrix
-cores. Every design choice below follows from that and from the shared DDR4. The kernels
-were designed and tuned on the Vega. On macOS the engine swaps its GPU layer for
-`skyla-metal`, which runs an MSL twin of every kernel with the same bindings and graph,
-32-lane reductions, an M5-tuned decode tactic and a prefill GEMM on the neural
-accelerators.
+NOTE: Earlier Apple GPUs and macOS versions before 26 can run the Metal 3.1 kernels. We did not test them.
 
 ## Quick start
 
-### Requirements
+This repository holds the kernels, the engine, and the CPU reference.
+The `skyla` command is in [skyla-platform](https://github.com/maulanasdqn/skyla-platform).
 
-Windows (Vivobook):
+1. Clone the two repositories into one folder:
 
-- Windows 11 with an AMD Vulkan 1.3 driver
-- [Rust](https://rustup.rs/) (stable, MSVC toolchain) and the Visual Studio C++ Build Tools
-- [Vulkan SDK](https://vulkan.lunarg.com/) (provides `glslc` and the validation layer)
+   ```sh
+   git clone https://github.com/maulanasdqn/skyla-kernel.git
+   git clone https://github.com/maulanasdqn/skyla-platform.git
+   ```
 
-```powershell
-winget install Rustlang.Rustup KhronosGroup.VulkanSDK
-winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-```
+2. Build the command:
 
-macOS (Apple silicon, checked on the M5):
+   ```sh
+   cd skyla-platform
+   cargo build --release -p skyla-cli
+   ```
 
-- macOS 26 or later (Metal 4, for the tensor ops used by prefill)
-- [Rust](https://rustup.rs/) (stable)
-- `glslc` from Homebrew, still needed to build the SPIR-V kernels
-- Optional: MoltenVK and the Vulkan loader, for `--features vulkan`, `skyla probe` and
-  `skyla bench-bw`
+3. Start a chat with a GGUF model file:
 
-```sh
-brew install shaderc
-brew install molten-vk vulkan-loader   # optional
-```
+   ```sh
+   ./target/release/skyla chat path/to/model.gguf
+   ```
 
-The Metal kernels are compiled from source when a model loads, so Xcode is not needed.
+GGUF is the model file format of llama.cpp.
 
-### Build
+## Commands
 
-```powershell
-git clone https://github.com/maulanasdqn/skyla-kernel.git
-cd skyla-kernel
-cargo build --release
-```
+| Command | What it does |
+|---|---|
+| `skyla chat <model>` | Start a chat in the terminal |
+| `skyla serve <model>` | Start the inference service |
+| `skyla run <model> --tokens <ids>` | Generate tokens from token ids |
+| `skyla run <model> --tokens <ids> --check` | Compare each step with the CPU reference |
+| `skyla run <model> --tokens <ids> --profile` | Show the GPU time of each stage |
+| `skyla probe` | Show the Metal device and its limits |
+| `skyla bench-bw` | Measure the read bandwidth of the GPU and the CPU |
 
-The command is the same on both machines. `build.rs` compiles every shader in
-`skyla-shaders/shaders` with `glslc`, and the subgroup kernels twice (64 and 32 lanes);
-set `GLSLC` if it is not found through `VULKAN_SDK` or `PATH`. On macOS the engine uses
-Metal; `cargo build --release --features skyla-engine/vulkan` builds the MoltenVK path
-instead, for A/B runs.
+## Supported models
 
-### Run it
+| Item | Supported |
+|---|---|
+| Architectures | `qwen3`, `qwen3moe`, `qwen35`, and the text part of `qwen3vl` |
+| Weight formats | Q8_0, Q4_K, Q6_K |
+| Head size | 128 or 256 |
+| Batch size | 1 for generation |
 
-This repository holds only the kernels, the engine and the CPU reference. The `skyla`
-command line (`run --check`, `ref`, `probe`, `bench-bw`, `chat`, `serve`, `wsp`), the
-tokenizer, chat sessions, the browser UI and the iPhone app live in
-[skyla-platform](https://github.com/maulanasdqn/skyla-platform), which builds against a
-checkout of this repository next to it (`../skyla-kernel`).
+A Q4_K_S file that contains Q5_K tensors does not load.
+
+## KV cache
+
+The KV cache holds the keys and values of the attention layers.
+Set its format with `--kv`.
+
+| `--kv` | Keys | Values | Size | Worst logit error, Qwen3-0.6B | Worst logit error, Qwen3-4B |
+|---|---|---|---:|---:|---:|
+| `f16` | f16 | f16 | 100% | 0.013 | 0.007 |
+| `v8` (default) | f16 | int8 | 77% | 0.076 | 0.029 |
+| `q8` | int8 | int8 | 53% | 0.362 | 0.080 |
+
+An int8 entry has one f16 scale for each 32 values.
+With int8 keys, Skyla rotates the query and the key by the same Hadamard transform.
+The rotation spreads outlier channels over all scale blocks. The dot product does not change.
+
+`q8` is the fastest format at long context. At 3 500 tokens on Qwen3-4B, decode attention takes 2.70 ms with `q8` and 3.16 ms with `v8`.
 
 ## How it works
 
-```text
-GGUF checkpoint (memory-mapped)
-      │
-      ▼
-load      weights repacked into kernel-native layouts across buffers sized to the device limit
-          activations planned at fixed offsets in one arena
-          RoPE/YaRN frequencies and norm weights precomputed into tables
-      │
-      ▼
-record    one command buffer for a decode step, one for a 128-token prefill chunk;
-          token, position and chunk size live in GPU memory, so recordings never change
-      │
-      ▼
-replay    per token: dequantize the embedding row on the CPU, replay, read logits
-```
+1. **Load.** Skyla reads the GGUF file into GPU buffers. It splits each weight block into aligned regions, so that each load is 16 bytes.
+2. **Plan.** Skyla puts all activations at fixed offsets in one buffer.
+3. **Record.** Skyla records one command list for a decode step and one for a 128-token prompt chunk.
+4. **Replay.** For each token, Skyla writes the token and the position to GPU memory, then replays the recording.
 
-### Kernels
+The token, the position, and the chunk size are in GPU memory. Thus a recording never changes.
 
 | Kernel | Design |
 |---|---|
-| Matrix-vector (decode) | One subgroup (wave64 on the Vega, 32 lanes on the M5) per group of rows; each lane streams 16 bytes of weights per step and keeps a slice of the input in registers across rows. Per-format tactics: Q4_K/Q6_K 2 waves × 4 rows on the Vega and 8 SIMD groups × 1 row on the M5, Q8_0 4 × 2 |
-| Matrix-matrix (prefill), Vega | 128 rows × 32 tokens per workgroup (a 128-token chunk is 4 column tiles; for MoE, one grid row per expert over the tokens routed to it); each 64-wide K step dequantizes once into LDS as f16; 4×4 micro-tiles accumulate with packed f16 FMA inside a step and f32 across steps |
-| Matrix-matrix (prefill), M5 | 128 rows × 64 tokens per threadgroup (32 for MoE experts); activations are converted to f16 once per GEMM; each 64-wide K step dequantizes weights into threadgroup memory as f16 and multiplies with the Metal 4 `matmul2d` tensor op on the neural accelerators, accumulating in a cooperative tensor across K |
-| Attention | Split-K decode attention (64-position chunks) with online softmax; one workgroup serves all query heads of a KV head (GQA); causal per token in prefill |
-| QK-norm + RoPE | Fused per head, writes the KV cache, quantizes keys/values in registers when int8 |
-| RMSNorm, SiLU·mul, merge | Small kernels; RMSNorm uses one 1024-thread workgroup |
-| Gated DeltaNet (Metal) | A causal conv kernel, then one threadgroup per value head and 16 state columns; each SIMD group keeps 4 columns of the 128×128 recurrent state in registers across the whole prefill chunk, so the state touches memory once per chunk; a separate kernel applies the gated RMSNorm |
-
-### Weight layouts
-
-GGUF blocks are split into aligned regions so every load is a full `uvec4`, with no
-change in bytes per weight:
-
-| Format | Block | Regions |
-|---|---|---|
-| Q8_0 | 34 B / 32 weights | int8 quants · f16 scales |
-| Q4_K | 144 B / 256 weights | nibbles · 16-byte header (d, dmin, packed 6-bit scales) |
-| Q6_K | 210 B / 256 weights | low nibbles · high bits · int8 scales · f16 d |
-
-### KV cache
-
-Keys and values are stored as f16 or as int8 with one f16 scale per 32 elements. Qwen3
-keys carry outliers near 200 after QK-norm, so int8 keys are noticeably less accurate;
-values are not. The default keeps keys in f16 and values in int8, which fits a 16k context
-in 1.84 GiB.
-
-| `--kv` | Worst logit error on R1-8B | Decode at 4k context | 16k context |
-|---|---:|---:|---|
-| `f16` | 0.15 | 6.57 tok/s | 2.3 GiB, over the allocation cap |
-| `v8` | 0.19 | 6.72 tok/s | 1.84 GiB |
-| `q8` | 2.01 | 6.88 tok/s | 1.28 GiB |
+| Matrix-vector (decode) | One SIMD group for each group of rows. Q8_0 folds the RMS norm and the SiLU gate into its input. |
+| Matrix-matrix (prompt) | 128 rows by 64 tokens. Weights go to f16 in threadgroup memory, then the Metal 4 `matmul2d` op multiplies them on the tensor units. |
+| Decode attention | Split over the keys, with online softmax. One SIMD group takes up to 4 query heads of one KV head. |
+| Prompt attention | Flash attention with `matmul2d` for Q·Kᵀ and P·V. |
+| Gated DeltaNet | One threadgroup for each value head. The recurrent state stays in registers for a full prompt chunk. |
 
 ## Correctness
 
-`skyla-ref` is a deliberately plain f32 implementation of the qwen3 and qwen35 forward passes. Every GPU
-change is checked with `skyla run --check`, which runs both in lockstep and reports the top
-token and the largest logit difference at every step, with the Vulkan validation layer on.
+`skyla-ref` is a plain f32 CPU implementation of the `qwen3` and `qwen35` forward passes.
+`skyla run --check` runs the GPU engine and the reference in lockstep.
+It shows the top token and the largest logit difference at each step.
 
-- The CPU reference matches llama.cpp's Vulkan backend on R1-8B to 3–4 decimals of
-  probability. llama.cpp's CPU backend disagrees with both on this model.
-- The GPU engine matches the reference on every greedy token in the recorded checks;
-  the worst logit difference with the default settings is under 0.2. On the M5 the
-  Metal backend matches the reference with no top-1 disagreements on all five test
-  models, including the MoE; the MoltenVK path also runs clean under the validation
-  layer.
-
-## Findings along the way
-
-- **Memory placement decides bandwidth.** The 8 + 32 GB modules run dual-channel only for
-  the first 16 GB, and Windows decides where pages land, so measured bandwidth moves
-  between runs (35–42 GB/s). Performance decisions are made only from interleaved A/B runs
-  of separately built binaries.
-- **Fusion loses on Vega.** Folding RMSNorm or SiLU into the next matrix-vector kernel was
-  20% and 14% slower: extra loads and registers lower occupancy in kernels that need every
-  resident wave to hide DRAM latency. Moving activations to device-local memory was 2%
-  slower. All three are recorded as rejected tactics.
-- **YaRN is on even for short prompts.** The R1 distill uses YaRN RoPE scaling (factor 4,
-  `mscale` 1.139), which changes outputs from the first token.
-- **`subgroupClusteredMax(x, 32)` is broken on AMD driver 23.19** for the upper half of a
-  64-lane wave; Skyla uses an explicit `subgroupShuffleXor` butterfly instead.
-- **wave64 was baked into every reduction.** On the M5's 32-lane SIMD groups each
-  `subgroupAdd` summed half a row and the first run disagreed on every token (logit error
-  26); the subgroup kernels now take the lane count as a build-time variant.
-- **MoltenVK cannot timestamp around a single dispatch.** `bench-bw` first reported
-  6500 GB/s on the M5; it now times consecutive bottom-of-pipe stamps (134 GB/s).
-- **`simdgroup_matrix` tops out near 3 TFLOPS on the M5.** With it, 80% of prefill GEMM
-  time was the multiply itself, whatever the tile shape or alignment; the Metal 4
-  `matmul2d` tensor op runs on the neural accelerators and more than doubled prefill.
-  Once the multiply was fast, re-reading f32 activations for every row tile was the next
-  largest cost, which 128-row tiles halved and f16 activations trimmed further.
-- **A 9 GB model on a 16 GB Mac is held once, not twice.** Weights are read with
-  `F_NOCACHE` straight into GPU buffers instead of being copied from the memory map, and
-  loading the MoE went from 14 s to 4.2 s. When other apps already fill memory, the first
-  prompt after loading it can still take seconds while macOS decompresses weight pages.
-- **A hot or charging MacBook drifts by up to 30%.** M5 numbers come from interleaved
-  runs after a cool-down; `skyla run --warmup` runs the prompt once first, as
-  `mlx_lm.benchmark` does.
+Qwen3-0.6B, Qwen3.5-0.8B, Qwen3-4B, and Qwen3-30B-A3B match the reference on each greedy token, with `--kv v8` and with `--kv q8`.
 
 ## Repository layout
 
-| Crate | Role |
+| Crate | Contents |
 |---|---|
-| `skyla-vk` | Minimal Vulkan layer: device, buffers, specialized pipelines with several descriptor sets, recorded and replayed command buffers, GPU timestamps |
-| `skyla-metal` | Native Metal layer with the same surface, used on macOS, and the MSL twin of every kernel (`kernels/`, see its `CONVENTIONS.md`) |
-| `skyla-shaders` | GLSL compute kernels, compiled to SPIR-V at build time, with 64- and 32-lane variants of the subgroup kernels |
-| `skyla-gguf` | Memory-mapped GGUF reader and F32/F16/Q8_0/Q4_K/Q6_K dequantization |
-| `skyla-ref` | f32 CPU reference forward pass and YaRN RoPE tables |
-| `skyla-engine` | Weight planner, activation arena, KV layouts, recorded decode and prefill graphs |
+| `skyla-metal` | The Metal layer: device, buffers, pipelines, recorded command lists, and the kernels in `kernels/` |
+| `skyla-engine` | The weight planner, the activation buffer, the KV cache layouts, and the decode and prompt graphs |
+| `skyla-gguf` | The GGUF reader, with dequantization of F32, F16, Q8_0, Q4_K, and Q6_K |
+| `skyla-ref` | The f32 CPU reference and the RoPE tables |
 
-Code conventions: crates live at the repository root, source files stay under 200 lines,
-and the code carries no comments; design notes live in [docs/roadmap.md](docs/roadmap.md),
-which also holds every measurement behind the numbers above.
+The rules for a Metal kernel are in [skyla-metal/kernels/CONVENTIONS.md](skyla-metal/kernels/CONVENTIONS.md).
+The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Limitations
 
-- `qwen3` and `qwen3moe` models, the text side of `qwen3vl` (head size 128), and `qwen35`
-  on Metal only, in three weight formats (Q8_0, Q4_K, Q6_K). Q4_K_S files that mix in
-  Q5_K tensors do not load.
-- Batch size 1 for generation.
-- Prefill slows on long contexts (about 40 tok/s at 4k tokens) because each query in a
-  prefill chunk reads the KV cache separately.
-- Tuned on two machines. It runs on Vulkan 1.3 GPUs with FP16, 8/16-bit storage and a
-  subgroup size of 32 or 64, and on Apple silicon with Metal 4; only the Vega 8 and the
-  M5 have been checked. Earlier Apple GPUs should run the Metal backend but are untested.
-- On the M5, prompt processing is still behind MLX (51–69% dense, 49% MoE): load,
-  dequantization and the multiply run one after another in each K step.
-
-## Roadmap
-
-See [docs/roadmap.md](docs/roadmap.md). Next: a larger prefill chunk for MoE on the M5, sharing KV reads across a prefill chunk, and a
-`skyla compile` step that runs the tactic sweeps on the target and stores the evidence.
+- Skyla runs only on Apple GPUs. We removed the Vulkan backend for other GPUs in December 2026.
+- Prompt processing is slower than MLX: 70 to 74% of its speed for dense models, and 56% for MoE.
+- Prompt speed drops at long context. Qwen3-4B processes 1 006 tok/s at 512 tokens and about 795 tok/s at 3 584 tokens.
+- A hot or charging MacBook can be up to 30% slower. Compare speeds only from runs that alternate after a cool-down.
 
 ## License
 

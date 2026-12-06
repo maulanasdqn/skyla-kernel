@@ -5,15 +5,6 @@ members = [
     "skyla-gguf",
     "skyla-metal",
     "skyla-ref",
-    "skyla-shaders",
-    "skyla-vk",
-]
-default-members = [
-    "skyla-engine",
-    "skyla-gguf",
-    "skyla-ref",
-    "skyla-shaders",
-    "skyla-vk",
 ]
 
 [workspace.package]
@@ -24,7 +15,6 @@ repository = "https://github.com/maulanasdqn/skyla-kernel"
 
 [workspace.dependencies]
 anyhow = "1"
-ash = "0.38"
 half = "2"
 libc = "0.2"
 memmap2 = "0.9"
@@ -35,8 +25,6 @@ skyla-engine = { path = "skyla-engine" }
 skyla-gguf = { path = "skyla-gguf" }
 skyla-metal = { path = "skyla-metal" }
 skyla-ref = { path = "skyla-ref" }
-skyla-shaders = { path = "skyla-shaders" }
-skyla-vk = { path = "skyla-vk" }
 
 [profile.release]
 debug = 1
