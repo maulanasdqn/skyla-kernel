@@ -30,11 +30,12 @@ constant bool V_Q8 = (SPEC_3) != 0;
 constant uint HEAD_DIM = SPEC_4;
 constant uint Q_HEAD = SPEC_5;
 
-constant uint E = HEAD_DIM / LANES;
-constant uint NV = E / 4;
+// Each lane takes EL consecutive dims of every key and value, as NV vectors.
+constant uint EL = HEAD_DIM / LANES;
+constant uint NV = EL / 4;
 constant uint PART = HEAD_DIM + 2;
-// Keys loaded before any of them is used, so that the loads overlap.
-constant uint UNROLL = 4;
+// Keys loaded before use. Two keep the N_REP q and acc arrays in registers.
+constant uint UNROLL = 2;
 
 // A zero chunk sizes the key splits at run time (decode): the positions are
 // spread over all n_split splits, which the engine sets to fill the GPU.
@@ -62,31 +63,38 @@ struct Push {
 
 static inline void load(
     thread float4 *v,
-    const device half2 *kv,
+    const device half *kv,
     const device char *kv8,
     const device half *kvs,
     constant Push &p,
     bool q8, uint cache, uint scales, uint i, uint kvh, uint lane)
 {
-    uint at = (kvh * p.ctx + i) * (HEAD_DIM / 2) + lane * (E / 2);
+    uint row = kvh * p.ctx + i;
+    uint at = row * HEAD_DIM + lane * EL;
     if (!q8) {
         for (uint n = 0; n < NV; n++) {
-            float2 lo = float2(kv[cache / 2 + at + 2 * n]);
-            float2 hi = float2(kv[cache / 2 + at + 2 * n + 1]);
-            v[n] = float4(lo, hi);
+            v[n] = float4(*(const device half4 *)(kv + cache + at + 4 * n));
         }
         return;
     }
-    float s = float(kvs[scales + (kvh * p.ctx + i) * (HEAD_DIM / 32) + lane * E / 32]);
+    float s = float(kvs[scales + row * (HEAD_DIM / 32) + lane * EL / 32]);
     for (uint n = 0; n < NV; n++) {
-        v[n] = float4(*(const device char4 *)(kv8 + cache + at * 2 + 4 * n)) * s;
+        v[n] = float4(*(const device char4 *)(kv8 + cache + at + 4 * n)) * s;
     }
+}
+
+// A shuffle butterfly; simd_sum is slower here on Apple GPUs.
+static inline float lane_sum(float v) {
+    for (ushort d = 1; d < LANES; d *= 2) {
+        v += simd_shuffle_xor(v, d);
+    }
+    return v;
 }
 
 kernel void attention(
     device float *a            [[buffer(0)]],
     const device uint *ctl     [[buffer(1)]],
-    const device half2 *kv     [[buffer(2)]],
+    const device half *kv      [[buffer(2)]],
     const device char *kv8     [[buffer(3)]],
     const device half *kvs     [[buffer(4)]],
     constant Push &p           [[buffer(5)]],
@@ -94,6 +102,7 @@ kernel void attention(
     uint3 lid  [[thread_position_in_threadgroup]])
 {
     uint kvh = wg.x;
+    uint h0 = kvh * N_REP;
     uint split = wg.y;
     uint tok = wg.z;
     uint n_pos = ctl[1] + tok + 1;
@@ -110,7 +119,7 @@ kernel void attention(
     float l[N_REP];
     float4 acc[N_REP][NV];
     for (uint j = 0; j < N_REP; j++) {
-        uint qb = q_base + (kvh * N_REP + j) * Q_HEAD + lane * E;
+        uint qb = q_base + (h0 + j) * Q_HEAD + lane * EL;
         for (uint n = 0; n < NV; n++) {
             q[j][n] = float4(a[qb + 4 * n], a[qb + 4 * n + 1], a[qb + 4 * n + 2], a[qb + 4 * n + 3]) * p.scale;
             acc[j][n] = float4(0.0f);
@@ -136,7 +145,8 @@ kernel void attention(
                 for (uint n = 0; n < NV; n++) {
                     d += dot(q[j][n], k[u][n]);
                 }
-                s[u] = i0 + u < end ? simd_sum(d) : -INFINITY;
+                d = lane_sum(d);
+                s[u] = i0 + u < end ? d : -INFINITY;
                 mn = max(mn, s[u]);
             }
             float c = exp(m[j] - mn);
@@ -156,14 +166,14 @@ kernel void attention(
     }
 
     for (uint j = 0; j < N_REP; j++) {
-        uint base = part_base + ((kvh * N_REP + j) * p.n_split + split) * PART;
+        uint base = part_base + ((h0 + j) * p.n_split + split) * PART;
         if (lane == 0) {
             a[base] = m[j];
             a[base + 1] = l[j];
         }
         for (uint n = 0; n < NV; n++) {
             for (uint e = 0; e < 4; e++) {
-                a[base + 2 + lane * E + 4 * n + e] = acc[j][n][e];
+                a[base + 2 + lane * EL + 4 * n + e] = acc[j][n][e];
             }
         }
     }
