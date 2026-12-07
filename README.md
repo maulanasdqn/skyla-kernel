@@ -86,6 +86,15 @@ The simulator GPU has no tensor units, and each buffer is at most 256 MiB.
 Thus the simulator tests the Metal 3.1 kernels only.
 Qwen3-0.6B, Qwen3.5-0.8B, and Qwen3-4B match the reference in the simulator with a 512-token prompt.
 
+Speeds on an iPhone 17 Pro (A19 Pro GPU), with a 521-token prompt, in tok/s:
+
+| Model | Generation | Prompt |
+|---|---:|---:|
+| Qwen3-0.6B Q8_0 | 92.9 | 3 068 |
+| Qwen3-4B-2507, an abliterated fine-tune, Q4_K_M | 24.2 | 444 |
+
+The iOS app in skyla-platform measures these speeds. Set `SKYLA_BENCH_MODEL` to a model file in the Documents folder of the app.
+
 ## Quick start
 
 This repository holds the kernels, the engine, and the CPU reference.
