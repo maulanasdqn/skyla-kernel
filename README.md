@@ -1,6 +1,6 @@
 # Skyla Kernel
 
-Skyla Kernel runs large language models (LLMs) on the GPU of a Mac with Apple silicon.
+Skyla Kernel runs large language models (LLMs) on the GPU of Apple devices: Macs with Apple silicon, iPhones, and iPads.
 It uses Metal only.
 
 Skyla compiles a specialized kernel for each model shape when the model loads.
@@ -41,13 +41,50 @@ MLX uses 4.5-bit weights for all matrices. This difference is most of the gap at
 
 ## Requirements
 
-- A Mac with Apple silicon. We tune and test Skyla on the M5.
-- macOS 26 or later for the Metal 4 tensor units. Prompt processing uses them.
+- A Mac with Apple silicon, or an iPhone or iPad. We tune and test Skyla on the M5.
+- macOS 26 or iOS 26 or later for the Metal 4 tensor units. Prompt processing uses them.
 - [Rust](https://rustup.rs/), stable.
 
-Skyla compiles its Metal kernels from source when a model loads. You do not need Xcode.
+Skyla compiles its Metal kernels from source when a model loads. You do not need Xcode on a Mac.
 
-NOTE: Earlier Apple GPUs and macOS versions before 26 can run the Metal 3.1 kernels. We did not test them.
+NOTE: Earlier Apple GPUs and OS versions before 26 can run the Metal 3.1 kernels. We did not test them on hardware.
+
+## iPhone and iPad
+
+The same crates build for iOS with no change. The engine uses only Metal and shared memory, which iOS also has.
+
+| Target | Use |
+|---|---|
+| `aarch64-apple-ios` | An iPhone or iPad |
+| `aarch64-apple-ios-sim` | The iOS simulator on a Mac with Apple silicon |
+
+The iOS app and its C interface (`skyla-ffi`) are in [skyla-platform](https://github.com/maulanasdqn/skyla-platform).
+The app needs the `com.apple.developer.kernel.increased-memory-limit` entitlement. Without it, iOS stops the app at a lower memory limit.
+
+To test the kernels in the iOS simulator:
+
+1. Add the target:
+
+   ```sh
+   rustup target add aarch64-apple-ios-sim
+   ```
+
+2. Build the command for the simulator, in skyla-platform:
+
+   ```sh
+   cargo build --release -p skyla-cli --target aarch64-apple-ios-sim
+   ```
+
+3. Start a simulator, then run the check in it:
+
+   ```sh
+   xcrun simctl boot "iPhone 17 Pro"
+   xcrun simctl spawn booted ./target/aarch64-apple-ios-sim/release/skyla run path/to/model.gguf --tokens <ids> --check
+   ```
+
+The simulator GPU has no tensor units, and each buffer is at most 256 MiB.
+Thus the simulator tests the Metal 3.1 kernels only.
+Qwen3-0.6B, Qwen3.5-0.8B, and Qwen3-4B match the reference in the simulator with a 512-token prompt.
 
 ## Quick start
 

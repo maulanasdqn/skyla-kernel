@@ -18,7 +18,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build --release
+      - run: cargo clippy --target aarch64-apple-ios -- -D warnings
+      - run: cargo build --release --target aarch64-apple-ios-sim
