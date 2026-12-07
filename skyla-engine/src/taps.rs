@@ -38,7 +38,7 @@ impl Engine<'_> {
                 }
             }
             self.load(chunk)?;
-            self.ctx.replay(&self.prefill)?;
+            self.replay_prefill(chunk.len())?;
             self.pos += chunk.len() as u32;
             start += chunk.len();
         }

@@ -15,12 +15,12 @@ All values are tokens per second (tok/s).
 
 | Model | Format | Size | Generation | Prompt |
 |---|---|---:|---:|---:|
-| Qwen3-0.6B | Q8_0 | 0.6 GB | 175 | 5 615 |
-| Qwen3.5-0.8B | Q8_0 | 0.8 GB | 145 | 4 738 |
-| Qwen3-4B-Instruct-2507 | Q4_K_M | 2.3 GB | 49.5 | 1 006 |
-| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 4.7 GB | 27.1 | 546 |
-| Qwen3.5-9B | Q4_K_M | 5.8 GB | 25.0 | 538 |
-| Qwen3-30B-A3B-Instruct-2507 REAP-15B (MoE) | Q4_K_M | 9.1 GB | 55.6 | 628 |
+| Qwen3-0.6B | Q8_0 | 0.6 GB | 175 | 6 296 |
+| Qwen3.5-0.8B | Q8_0 | 0.8 GB | 145 | 5 305 |
+| Qwen3-4B-Instruct-2507 | Q4_K_M | 2.3 GB | 49.5 | 1 066 |
+| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 4.7 GB | 27.1 | 597 |
+| Qwen3.5-9B | Q4_K_M | 5.8 GB | 25.0 | 582 |
+| Qwen3-30B-A3B-Instruct-2507 REAP-15B (MoE) | Q4_K_M | 9.1 GB | 55.6 | 913 |
 
 MoE means mixture of experts. The 30B model uses 8 of its 128 experts for each token.
 
@@ -31,10 +31,10 @@ Compared with MLX 0.32 on the same machine (earlier measurement, 4-bit and 8-bit
 
 | Model | Generation, Skyla | Generation, MLX | Prompt, Skyla | Prompt, MLX |
 |---|---:|---:|---:|---:|
-| Qwen3-0.6B | 175 | 167 | 5 615 | 8 065 |
-| Qwen3-4B-Instruct-2507 | 49.5 | 51.9 | 1 006 | 1 363 |
-| DeepSeek-R1-0528-Qwen3-8B | 27.1 | 28.9 | 546 | 737 |
-| Qwen3-30B-A3B REAP-15B | 55.6 | 61.2 | 628 | 1 119 |
+| Qwen3-0.6B | 175 | 167 | 6 296 | 8 065 |
+| Qwen3-4B-Instruct-2507 | 49.5 | 51.9 | 1 066 | 1 363 |
+| DeepSeek-R1-0528-Qwen3-8B | 27.1 | 28.9 | 597 | 737 |
+| Qwen3-30B-A3B REAP-15B | 55.6 | 61.2 | 913 | 1 119 |
 
 Q4_K_M keeps the output head and part of each `down` matrix in 6.5-bit Q6_K.
 MLX uses 4.5-bit weights for all matrices. This difference is most of the gap at generation.
@@ -120,7 +120,7 @@ The rotation spreads outlier channels over all scale blocks. The dot product doe
 
 1. **Load.** Skyla reads the GGUF file into GPU buffers. It splits each weight block into aligned regions, so that each load is 16 bytes.
 2. **Plan.** Skyla puts all activations at fixed offsets in one buffer.
-3. **Record.** Skyla records one command list for a decode step and one for a 128-token prompt chunk.
+3. **Record.** Skyla records one command list for a decode step. It records two for prompt chunks: one for 128 tokens and one for 512 tokens.
 4. **Replay.** For each token, Skyla writes the token and the position to GPU memory, then replays the recording.
 
 The token, the position, and the chunk size are in GPU memory. Thus a recording never changes.
@@ -156,8 +156,8 @@ The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md
 ## Limitations
 
 - Skyla runs only on Apple GPUs. We removed the Vulkan backend for other GPUs in December 2026.
-- Prompt processing is slower than MLX: 70 to 74% of its speed for dense models, and 56% for MoE.
-- Prompt speed drops at long context. Qwen3-4B processes 1 006 tok/s at 512 tokens and about 795 tok/s at 3 584 tokens.
+- Prompt processing is slower than MLX: 78 to 82% of its speed.
+- Prompt speed drops at long context. Qwen3-4B processes 1 066 tok/s at 512 tokens and 855 tok/s at 3 584 tokens.
 - A hot or charging MacBook can be up to 30% slower. Compare speeds only from runs that alternate after a cool-down.
 
 ## License

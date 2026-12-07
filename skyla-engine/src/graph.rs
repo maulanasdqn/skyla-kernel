@@ -42,7 +42,7 @@ impl Graph<'_> {
                 mv.folded(input)
             }
         };
-        let cols = if batched { BATCH as u32 / MATMUL_TILE_COLS } else { 1 };
+        let cols = if batched { self.b / MATMUL_TILE_COLS } else { 1 };
         self.r.dispatch_set(pipeline, m.buf, [groups, 1, cols], &push);
     }
 
@@ -70,7 +70,7 @@ impl Graph<'_> {
         let p = &self.k.to_half;
         let (dst, stride) = (2 * self.a.half, width.next_multiple_of(64) as u32);
         let push = [x.0, dst, width as u32, x.1, stride, per_token];
-        let rows = BATCH as u32 * per_token;
+        let rows = self.b * per_token;
         self.r.dispatch(p, [(width as u32 / 4).div_ceil(256), rows, 1], &push);
         self.r.barrier();
         (dst, stride)
@@ -129,13 +129,12 @@ impl Graph<'_> {
                     scale.to_bits(),
                     a.s_q,
                     a.s_part,
-                    a.n_split,
+                    self.n_split(),
                 ];
                 let tokens = prefill.rows / (c.n_head / c.n_head_kv) as u32;
-                let splits = a.max_ctx.div_ceil(prefill.chunk);
                 self.r.dispatch(
                     &prefill.pipeline,
-                    [c.n_head_kv as u32, b.div_ceil(tokens), splits],
+                    [c.n_head_kv as u32, b.div_ceil(tokens), a.batch_split],
                     &push,
                 );
                 prefill.chunk
@@ -163,7 +162,7 @@ impl Graph<'_> {
     fn n_split(&self) -> u32 {
         match self.batched {
             false => self.a.n_split.min(DECODE_GROUPS / self.c.n_head_kv as u32).max(1),
-            true => self.a.n_split,
+            true => self.a.batch_split,
         }
     }
 
@@ -277,7 +276,9 @@ impl Graph<'_> {
 #[derive(Clone, Copy)]
 pub enum Mode {
     Decode,
-    Prefill,
+    /// A prefill step of up to this many tokens.
+    Prefill(usize),
+    /// The first layers of a full prefill step.
     Prefix(usize),
 }
 
@@ -296,7 +297,11 @@ pub fn record(
         _ => None,
     };
     ctx.record(profile, |r| {
-        let b = if batched { BATCH as u32 } else { 1 };
+        let b = match mode {
+            Mode::Decode => 1,
+            Mode::Prefill(batch) => batch as u32,
+            Mode::Prefix(_) => BATCH as u32,
+        };
         let g = Graph { r, k, a, c, batched, b };
         for (l, lw) in w.layers.iter().enumerate().take(upto.unwrap_or(usize::MAX)) {
             g.layer(l, lw, w);

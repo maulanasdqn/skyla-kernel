@@ -9,7 +9,8 @@ struct Push {
     uint n_used;
 };
 
-constant uint MAX_SLOTS = 1024;
+// BATCH tokens with 8 experts each. The engine checks the limit.
+constant uint MAX_SLOTS = 4096;
 
 kernel void moe_sort(
     device uint *a             [[buffer(0)]],
@@ -17,12 +18,14 @@ kernel void moe_sort(
     uint3 lid  [[thread_position_in_threadgroup]])
 {
     threadgroup atomic_uint count[256];
+    threadgroup atomic_uint fill[256];
     threadgroup uint start[256];
     threadgroup uint sid[MAX_SLOTS];
 
     uint t = lid.x;
     uint n = min(a[2] * p.n_used, MAX_SLOTS);
     atomic_store_explicit(&count[t], 0u, memory_order_relaxed);
+    atomic_store_explicit(&fill[t], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = t; i < n; i += 256) {
@@ -44,12 +47,11 @@ kernel void moe_sort(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // The order of the slots of one expert does not change a result: the
+    // matmul computes each token column on its own.
     for (uint i = t; i < n; i += 256) {
         uint e = sid[i];
-        uint rank = 0;
-        for (uint j = 0; j < i; j++) {
-            rank += uint(sid[j] == e);
-        }
+        uint rank = atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
         a[p.list_off + start[e] + rank] = i;
     }
 }

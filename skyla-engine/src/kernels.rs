@@ -19,6 +19,9 @@ pub const MATMUL_TILE_ROWS: u32 = 128;
 /// Tokens in one tile of the dense and the expert matmuls.
 pub const MATMUL_TILE_COLS: u32 = 64;
 pub const MOE_TILE_COLS: u32 = 32;
+/// The most experts, and expert slots in one prefill step, that moe_sort holds.
+pub const MOE_EXPERTS: usize = 256;
+pub const MOE_SLOTS: usize = 4096;
 /// Lanes in one simdgroup.
 const LANES: u32 = 32;
 const EXPERT_LPR: [u32; 3] = [64, 32, 16];
@@ -126,6 +129,19 @@ fn has_tensor_units(ctx: &Context) -> bool {
     std::env::var_os(NO_TENSOR_ENV).is_none() && ctx.has_tensor_units()
 }
 
+/// The prefill attention kernel for this model, with its query rows and key
+/// chunk. None means prefill uses the split attention kernel.
+pub fn prefill_shape(ctx: &Context, c: &Config) -> Option<(&'static str, u32, u32)> {
+    let n_rep = (c.n_head / c.n_head_kv) as u32;
+    let head_dim = c.head_dim as u32;
+    match head_dim {
+        _ if !matches!(n_rep, 1 | 2 | 4 | 8) => None,
+        128 | 256 if has_tensor_units(ctx) => Some(("attention_tensor", 8192 / head_dim, 512)),
+        128 if n_rep <= 4 => Some(("attention_prefill", 32, 256)),
+        _ => None,
+    }
+}
+
 /// The batched attention kernel for prefill. One threadgroup takes `rows`
 /// query rows over `chunk` keys.
 pub struct Prefill {
@@ -202,18 +218,13 @@ impl Kernels {
                 &[n_rep, DECODE_CHUNK, k8, v8, head_dim, q_head],
             )?,
             merge: build("attention_merge", &[a, a], &[head_dim, gated])?,
-            prefill: match (head_dim, k8) {
-                _ if !matches!(n_rep, 1 | 2 | 4 | 8) => None,
-                (128 | 256, _) if tensor => Some(("attention_tensor", 8192 / head_dim, 512)),
-                (128, _) if n_rep <= 4 => Some(("attention_prefill", 32, 256)),
-                _ => None,
-            }
-            .map(|(name, rows, chunk)| {
-                let spec = [n_rep, k8, v8, gated, chunk, head_dim];
-                let pipeline = build(name, &[a, a, kv, kv, kv], &spec)?;
-                Ok::<_, anyhow::Error>(Prefill { pipeline, rows, chunk })
-            })
-            .transpose()?,
+            prefill: prefill_shape(ctx, c)
+                .map(|(name, rows, chunk)| {
+                    let spec = [n_rep, k8, v8, gated, chunk, head_dim];
+                    let pipeline = build(name, &[a, a, kv, kv, kv], &spec)?;
+                    Ok::<_, anyhow::Error>(Prefill { pipeline, rows, chunk })
+                })
+                .transpose()?,
             silu: build("silu_mul", &[a, a], &[])?,
             take_last: build("take_last", &[a, a], &[])?,
             logits: build("moe_logits", &[w0, a, a], &[])?,

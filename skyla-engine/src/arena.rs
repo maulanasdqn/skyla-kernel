@@ -4,7 +4,11 @@ use anyhow::{ensure, Result};
 use skyla_ref::Config;
 
 pub const ATTENTION_CHUNK: u32 = 64;
-pub const BATCH: usize = 128;
+/// The most prompt tokens in one prefill step. Large steps give each expert
+/// of a MoE model enough tokens for its matmul tiles.
+pub const BATCH: usize = 512;
+/// The prefill step for a chunk of this many tokens or fewer.
+pub const SMALL_BATCH: usize = 128;
 
 pub struct Arena {
     pub buffer: Buffer,
@@ -27,7 +31,10 @@ pub struct Arena {
     pub s_kv: u32,
     pub s_ff: u32,
     pub s_part: u32,
+    /// Key splits of decode attention.
     pub n_split: u32,
+    /// Key splits of each token in batched attention.
+    pub batch_split: u32,
     pub max_ctx: u32,
     pub kv_layout: KvLayout,
     pub moe: MoeRegions,
@@ -80,8 +87,17 @@ impl Layout {
 }
 
 impl Arena {
-    pub fn new(ctx: &Context, c: &Config, max_ctx: usize, precision: KvPrecision) -> Result<Self> {
+    /// `prefill_chunk` is the key chunk of the prefill attention kernel, if
+    /// the model has one.
+    pub fn new(
+        ctx: &Context,
+        c: &Config,
+        max_ctx: usize,
+        precision: KvPrecision,
+        prefill_chunk: Option<u32>,
+    ) -> Result<Self> {
         let n_split = (max_ctx as u32).div_ceil(ATTENTION_CHUNK);
+        let batch_split = (max_ctx as u32).div_ceil(prefill_chunk.unwrap_or(ATTENTION_CHUNK));
         let mut l = Layout { size: 64 };
         let (x, s_embd) = l.batched(c.n_embd);
         let (n, _) = l.batched(c.n_embd);
@@ -92,7 +108,10 @@ impl Arena {
         let (attn, s_attn) = l.batched(c.n_head * c.head_dim);
         let (gate, s_ff) = l.batched(c.n_ff);
         let (up, _) = l.batched(c.n_ff);
-        let (part, s_part) = l.batched(c.n_head * n_split as usize * (c.head_dim + 2));
+        let part_head = c.n_head * (c.head_dim + 2);
+        let s_part = (part_head * batch_split as usize).next_multiple_of(64);
+        let part = l.single((s_part * BATCH).max(part_head * n_split as usize));
+        let s_part = s_part as u32;
         let last = l.single(c.n_embd);
         let logits = l.single(c.n_vocab);
         let stride = c.n_ff_expert.next_multiple_of(64);
@@ -173,6 +192,7 @@ impl Arena {
             s_ff,
             s_part,
             n_split,
+            batch_split,
             max_ctx: max_ctx as u32,
             kv_layout,
             moe,

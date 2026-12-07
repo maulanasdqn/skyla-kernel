@@ -1,7 +1,7 @@
-use crate::arena::{Arena, BATCH};
+use crate::arena::{Arena, BATCH, SMALL_BATCH};
 use crate::gpu::{Context, Recording};
 use crate::graph::{self, Mode};
-use crate::kernels::Kernels;
+use crate::kernels::{prefill_shape, Kernels, MOE_EXPERTS, MOE_SLOTS};
 use crate::kv::KvPrecision;
 use crate::weights::Weights;
 use anyhow::{anyhow, ensure, Result};
@@ -10,7 +10,10 @@ use skyla_ref::Config;
 
 pub struct Engine<'g> {
     decode: Recording,
-    pub(crate) prefill: Recording,
+    /// The prefill steps for SMALL_BATCH and for BATCH tokens.
+    prefill: [Recording; 2],
+    /// The prefill step that ran last.
+    last_prefill: usize,
     pub(crate) kernels: Kernels,
     pub(crate) arena: Arena,
     pub(crate) weights: Weights,
@@ -39,19 +42,30 @@ impl<'g> Engine<'g> {
             matches!(config.n_head / config.n_head_kv, 1..=8),
             "unsupported GQA ratio"
         );
+        ensure!(
+            config.n_expert <= MOE_EXPERTS && config.n_expert_used * BATCH <= MOE_SLOTS,
+            "no MoE kernels for {} experts with {} used per token",
+            config.n_expert,
+            config.n_expert_used
+        );
         let t = g.tensor("token_embd.weight")?;
         let embd = (t.dtype, g.data(t), t.dtype.row_bytes(config.n_embd)?);
 
         let ctx = Context::new()?;
         let weights = Weights::load(&ctx, g, &config)?;
-        let arena = Arena::new(&ctx, &config, max_ctx, kv)?;
+        let prefill_chunk = prefill_shape(&ctx, &config).map(|(_, _, chunk)| chunk);
+        let arena = Arena::new(&ctx, &config, max_ctx, kv, prefill_chunk)?;
         let kernels = Kernels::new(&ctx, &weights.buffers, &arena.buffer, &arena.kv, &config, kv)?;
         let decode = graph::record(&ctx, &kernels, &weights, &arena, &config, Mode::Decode, profile)?;
-        let prefill = graph::record(&ctx, &kernels, &weights, &arena, &config, Mode::Prefill, profile)?;
+        let prefill = [SMALL_BATCH, BATCH]
+            .map(|batch| graph::record(&ctx, &kernels, &weights, &arena, &config, Mode::Prefill(batch), profile));
+        let [small, large] = prefill;
+        let prefill = [small?, large?];
 
         let mut engine = Self {
             decode,
             prefill,
+            last_prefill: 0,
             kernels,
             arena,
             weights,
@@ -87,7 +101,7 @@ impl<'g> Engine<'g> {
 
     pub fn last_step_profile(&self, prefill: bool) -> Result<Vec<(&'static str, f64)>> {
         match prefill {
-            true => self.ctx.marks(&self.prefill),
+            true => self.ctx.marks(&self.prefill[self.last_prefill]),
             false => self.ctx.marks(&self.decode),
         }
     }
@@ -142,9 +156,15 @@ impl<'g> Engine<'g> {
         ensure!(!tokens.is_empty(), "prefill needs at least one token");
         for chunk in tokens.chunks(BATCH) {
             self.load(chunk)?;
-            self.ctx.replay(&self.prefill)?;
+            self.replay_prefill(chunk.len())?;
             self.pos += chunk.len() as u32;
         }
         self.logits()
+    }
+
+    /// Replays the smallest prefill step that holds `tokens` tokens.
+    pub(crate) fn replay_prefill(&mut self, tokens: usize) -> Result<()> {
+        self.last_prefill = (tokens > SMALL_BATCH) as usize;
+        self.ctx.replay(&self.prefill[self.last_prefill])
     }
 }

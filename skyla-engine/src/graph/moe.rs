@@ -1,5 +1,4 @@
 use super::Graph;
-use crate::arena::BATCH;
 use crate::kernels::MOE_TILE_COLS;
 use crate::weights::{LayerWeights, QMatrix};
 use skyla_gguf::DType;
@@ -31,12 +30,8 @@ impl Graph<'_> {
             o[0], o[1], o[2], o[3], x.0, y.0, m.n_in, m.n_out, x.1, y.1, moe.table, moe.list, x_div,
         ];
         let n_expert = self.c.n_expert as u32;
-        self.r.dispatch_set(
-            mv.grouped(),
-            m.buf,
-            [groups, n_expert, BATCH as u32 / MOE_TILE_COLS],
-            &push,
-        );
+        self.r
+            .dispatch_set(mv.grouped(), m.buf, [groups, n_expert, self.b / MOE_TILE_COLS], &push);
     }
 
     pub(super) fn moe(&self, lw: &LayerWeights, router: u32) {
