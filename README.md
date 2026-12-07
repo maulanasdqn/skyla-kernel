@@ -15,12 +15,12 @@ All values are tokens per second (tok/s).
 
 | Model | Format | Size | Generation | Prompt |
 |---|---|---:|---:|---:|
-| Qwen3-0.6B | Q8_0 | 0.6 GB | 175 | 6 296 |
-| Qwen3.5-0.8B | Q8_0 | 0.8 GB | 145 | 5 305 |
-| Qwen3-4B-Instruct-2507 | Q4_K_M | 2.3 GB | 49.5 | 1 066 |
-| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 4.7 GB | 27.1 | 597 |
-| Qwen3.5-9B | Q4_K_M | 5.8 GB | 25.0 | 582 |
-| Qwen3-30B-A3B-Instruct-2507 REAP-15B (MoE) | Q4_K_M | 9.1 GB | 55.6 | 913 |
+| Qwen3-0.6B | Q8_0 | 0.6 GB | 175 | 7 062 |
+| Qwen3.5-0.8B | Q8_0 | 0.8 GB | 145 | 5 977 |
+| Qwen3-4B-Instruct-2507 | Q4_K_M | 2.3 GB | 49.5 | 1 262 |
+| DeepSeek-R1-0528-Qwen3-8B | Q4_K_M | 4.7 GB | 27.1 | 705 |
+| Qwen3.5-9B | Q4_K_M | 5.8 GB | 25.0 | 686 |
+| Qwen3-30B-A3B-Instruct-2507 REAP-15B (MoE) | Q4_K_M | 9.1 GB | 55.6 | 1 017 |
 
 MoE means mixture of experts. The 30B model uses 8 of its 128 experts for each token.
 
@@ -31,10 +31,10 @@ Compared with MLX 0.32 on the same machine (earlier measurement, 4-bit and 8-bit
 
 | Model | Generation, Skyla | Generation, MLX | Prompt, Skyla | Prompt, MLX |
 |---|---:|---:|---:|---:|
-| Qwen3-0.6B | 175 | 167 | 6 296 | 8 065 |
-| Qwen3-4B-Instruct-2507 | 49.5 | 51.9 | 1 066 | 1 363 |
-| DeepSeek-R1-0528-Qwen3-8B | 27.1 | 28.9 | 597 | 737 |
-| Qwen3-30B-A3B REAP-15B | 55.6 | 61.2 | 913 | 1 119 |
+| Qwen3-0.6B | 175 | 167 | 7 062 | 8 065 |
+| Qwen3-4B-Instruct-2507 | 49.5 | 51.9 | 1 262 | 1 363 |
+| DeepSeek-R1-0528-Qwen3-8B | 27.1 | 28.9 | 705 | 737 |
+| Qwen3-30B-A3B REAP-15B | 55.6 | 61.2 | 1 017 | 1 119 |
 
 Q4_K_M keeps the output head and part of each `down` matrix in 6.5-bit Q6_K.
 MLX uses 4.5-bit weights for all matrices. This difference is most of the gap at generation.
@@ -93,7 +93,7 @@ Speeds on an iPhone 17 Pro (A19 Pro GPU), with a 521-token prompt, in tok/s:
 | Qwen3-0.6B Q8_0 | 92.9 | 3 068 |
 | Qwen3-4B-2507, an abliterated fine-tune, Q4_K_M | 24.2 | 444 |
 
-The iOS app in skyla-platform measures these speeds. Set `SKYLA_BENCH_MODEL` to a model file in the Documents folder of the app.
+We measured these speeds before the change to the prompt matmul tile. The iOS app in skyla-platform measures them. Set `SKYLA_BENCH_MODEL` to a model file in the Documents folder of the app.
 
 ## Quick start
 
@@ -174,7 +174,7 @@ The token, the position, and the chunk size are in GPU memory. Thus a recording 
 | Kernel | Design |
 |---|---|
 | Matrix-vector (decode) | One SIMD group for each group of rows. Q8_0 folds the RMS norm and the SiLU gate into its input. |
-| Matrix-matrix (prompt) | 128 rows by 64 tokens. Weights go to f16 in threadgroup memory, then the Metal 4 `matmul2d` op multiplies them on the tensor units. |
+| Matrix-matrix (prompt) | 64 rows by 128 tokens, or 64 tokens in the 128-token step. Weights go to f16 in threadgroup memory. The Metal 4 `matmul2d` op reads the f16 activations from device memory and multiplies on the tensor units. A small tile lets more threadgroups share a GPU core. |
 | Decode attention | Split over the keys, with online softmax. One SIMD group takes up to 4 query heads of one KV head. |
 | Prompt attention | Flash attention with `matmul2d` for Q·Kᵀ and P·V. |
 | Gated DeltaNet | One threadgroup for each value head. The recurrent state stays in registers for a full prompt chunk. |
@@ -202,8 +202,8 @@ The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md
 ## Limitations
 
 - Skyla runs only on Apple GPUs. We removed the Vulkan backend for other GPUs in December 2026.
-- Prompt processing is slower than MLX: 78 to 82% of its speed.
-- Prompt speed drops at long context. Qwen3-4B processes 1 066 tok/s at 512 tokens and 855 tok/s at 3 584 tokens.
+- Prompt processing is slower than MLX: 88 to 96% of its speed.
+- Prompt speed drops at long context. Qwen3-4B processes 1 262 tok/s at 512 tokens and 930 tok/s at 3 584 tokens.
 - A hot or charging MacBook can be up to 30% slower. Compare speeds only from runs that alternate after a cool-down.
 
 ## License

@@ -20,16 +20,19 @@ constant bool MOE = (SPEC_2) != 0;
 #endif
 constant bool X_HALF = (SPEC_3) != 0;
 
-constant uint TM = 128;
-constant uint NT = 256;
+constant uint TM = 64;
+constant uint NT = 128;
 #ifndef TILE_N_MOE
 #define TILE_N_MOE 32
+#endif
+#ifndef SPEC_4
+#define SPEC_4 128
 #endif
 #if SPEC_2
 #define TILE_N TILE_N_MOE
 #endif
 #ifndef TILE_N
-#define TILE_N 64
+#define TILE_N SPEC_4
 #endif
 constant uint TN = TILE_N;
 constant uint TK = 64;
@@ -140,7 +143,7 @@ kernel void matmul(
     uint3 lid  [[thread_position_in_threadgroup]])
 {
     constexpr uint WS_BYTES = TM * PAD * 4;
-    constexpr uint XS_BYTES = TN * XK * 2;
+    constexpr uint XS_BYTES = MOE ? TN * XK * 2 : 0;
     constexpr uint STAGE_BYTES = MOE ? TM * TN * 4 : 0;
     constexpr uint SMEM_BYTES = WS_BYTES + XS_BYTES > STAGE_BYTES ? WS_BYTES + XS_BYTES : STAGE_BYTES;
     threadgroup uchar smem[SMEM_BYTES];
@@ -162,9 +165,11 @@ kernel void matmul(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<NT / 32>> op;
     using Tile = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+    using Dev = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+    using Right = metal::conditional_t<MOE, Tile, Dev>;
     Tile ta((threadgroup half *)ws, dextents<int32_t, 2>(TK, TM), array<int32_t, 2>{1, int(2 * PAD)});
     Tile tb(xs, dextents<int32_t, 2>(TK, TN), array<int32_t, 2>{1, int(XK)});
-    auto acc = op.get_destination_cooperative_tensor<Tile, Tile, float>();
+    auto acc = op.get_destination_cooperative_tensor<Tile, Right, float>();
     #pragma unroll
     for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         if (acc.is_valid_element(i)) {
@@ -183,7 +188,21 @@ kernel void matmul(
         xr[h] = MOE ? ctl[list + min(xt + (NT / 8) * h, n_tok - 1)] / p.x_div : col0 + xt + (NT / 8) * h;
     }
 
-    for (uint k0 = 0; k0 < p.n_in; k0 += TK) {
+    // Dense tiles read the half activations straight from device memory, so
+    // threadgroup memory holds only the weights and more tiles fit on a core.
+    // Token rows past n_tok are still inside the arena, and their outputs are
+    // not written.
+    if (!MOE) {
+        device half *xh = (device half *)x4 + p.x_off + col0 * p.x_stride;
+        for (uint k0 = 0; k0 < p.n_in; k0 += TK) {
+            dequant(w, wd, p, ws, grow, k0 + hk * 32, lr * PAD + hk * 16);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            Dev tx(xh + k0, dextents<int32_t, 2>(TK, TN), array<int32_t, 2>{1, int(p.x_stride)});
+            op.run(ta, tx, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (uint k0 = 0; MOE && k0 < p.n_in; k0 += TK) {
         dequant(w, wd, p, ws, grow, k0 + hk * 32, lr * PAD + hk * 16);
         #pragma unroll
         for (uint h = 0; h < TN / (NT / 8); h++) {

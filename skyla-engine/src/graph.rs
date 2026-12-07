@@ -1,6 +1,6 @@
 use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
 use crate::gpu::{Context, Recorder, Recording};
-use crate::kernels::{Input, Kernels, ATTENTION_HEADS, DECODE_CHUNK, DECODE_GROUPS, MATMUL_TILE_COLS};
+use crate::kernels::{Input, Kernels, ATTENTION_HEADS, DECODE_CHUNK, DECODE_GROUPS};
 use crate::weights::{Attention, DeltaNet, LayerWeights, Mixer, QMatrix, Weights};
 use anyhow::Result;
 use skyla_gguf::DType;
@@ -35,14 +35,17 @@ impl Graph<'_> {
             (false, DType::Q6K) => vec![o[0], o[1], o[2], o[3], x.0, y.0, m.n_in, m.n_out, 0, 0, 0],
             (false, _) => vec![o[0], o[1], x.0, y.0, m.n_in, m.n_out, 0, 0, 0],
         };
-        let pipeline = match input {
-            Input::Plain => mv.pipeline(accum),
+        let (pipeline, cols) = match input {
+            Input::Plain if batched => {
+                let (pipeline, tile_cols) = mv.batch_pipeline(accum, self.b);
+                (pipeline, self.b / tile_cols)
+            }
+            Input::Plain => (mv.pipeline(accum), 1),
             _ => {
                 push.extend([aux, self.c.eps.to_bits()]);
-                mv.folded(input)
+                (mv.folded(input), 1)
             }
         };
-        let cols = if batched { self.b / MATMUL_TILE_COLS } else { 1 };
         self.r.dispatch_set(pipeline, m.buf, [groups, 1, cols], &push);
     }
 

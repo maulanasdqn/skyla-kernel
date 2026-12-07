@@ -1,4 +1,4 @@
-use crate::arena::ATTENTION_CHUNK;
+use crate::arena::{ATTENTION_CHUNK, SMALL_BATCH};
 use crate::gpu::{Buffer, Context, Pipeline};
 use crate::kv::KvPrecision;
 use anyhow::Result;
@@ -15,9 +15,12 @@ pub const DECODE_GROUPS: u32 = 128;
 pub const ATTENTION_HEADS: u32 = 4;
 pub const Q8_0_TACTIC: (u32, u32) = (4, 2);
 pub const KQUANT_TACTIC: (u32, u32) = (8, 1);
-pub const MATMUL_TILE_ROWS: u32 = 128;
-/// Tokens in one tile of the dense and the expert matmuls.
-pub const MATMUL_TILE_COLS: u32 = 64;
+/// Rows and tokens in one tile of the tensor matmul. A step of SMALL_BATCH
+/// tokens uses the small token tile, so a short prompt computes fewer
+/// unused tokens.
+pub const MATMUL_TILE: (u32, u32, u32) = (64, 128, 64);
+/// Rows and tokens in one tile of the matmul without tensor units.
+pub const SIMD_MATMUL_TILE: (u32, u32, u32) = (128, 64, 64);
 pub const MOE_TILE_COLS: u32 = 32;
 /// The most experts, and expert slots in one prefill step, that moe_sort holds.
 pub const MOE_EXPERTS: usize = 256;
@@ -38,8 +41,12 @@ pub enum Input {
 
 pub struct Matvec {
     pipelines: Vec<Pipeline>,
+    /// The batched pipelines for a step of SMALL_BATCH tokens.
+    small: Vec<Pipeline>,
     experts: Vec<(u32, Pipeline)>,
     pub rows_per_group: u32,
+    /// Tokens in one tile of the batched pipelines and of the small ones.
+    cols_per_group: (u32, u32),
 }
 
 pub struct Kernels {
@@ -72,15 +79,18 @@ struct Kind {
     matmul_type: Option<u32>,
     tactic: (u32, u32),
     folds: bool,
+    /// Rows, tokens, and small-step tokens in one matmul tile.
+    tile: (u32, u32, u32),
 }
 
 fn matvec(ctx: &Context, kind: Kind, weights: &[Buffer], a: &Buffer) -> Result<Matvec> {
     let (waves, rows) = kind.tactic;
     // The folding kernels also read the norm weights in weights[0].
     let folds = kind.folds;
-    let build = |accum: u32, moe: u32, lpr: u32, input: Input| -> Result<Pipeline> {
+    let (tile_rows, tile_cols, small_cols) = kind.tile;
+    let build = |accum: u32, moe: u32, lpr: u32, input: Input, cols: u32| -> Result<Pipeline> {
         let mut spec = match kind.matmul_type {
-            Some(ty) => vec![ty, accum, moe, 1],
+            Some(ty) => vec![ty, accum, moe, 1, cols],
             None => vec![waves, accum, rows, moe, lpr],
         };
         if folds {
@@ -100,26 +110,41 @@ fn matvec(ctx: &Context, kind: Kind, weights: &[Buffer], a: &Buffer) -> Result<M
         }
         Ok(p)
     };
-    let mut pipelines = vec![build(0, 0, LANES, Input::Plain)?, build(1, 0, LANES, Input::Plain)?];
+    let plain = |cols: u32| -> Result<Vec<Pipeline>> {
+        Ok(vec![
+            build(0, 0, LANES, Input::Plain, cols)?,
+            build(1, 0, LANES, Input::Plain, cols)?,
+        ])
+    };
+    let mut pipelines = plain(tile_cols)?;
     if folds {
-        pipelines.push(build(0, 0, LANES, Input::Norm)?);
-        pipelines.push(build(1, 0, LANES, Input::Silu)?);
+        pipelines.push(build(0, 0, LANES, Input::Norm, 0)?);
+        pipelines.push(build(1, 0, LANES, Input::Silu, 0)?);
     }
+    let small = match kind.matmul_type.is_some() && small_cols != tile_cols {
+        true => plain(small_cols)?,
+        false => Vec::new(),
+    };
     let mut experts = Vec::new();
     match kind.matmul_type {
-        Some(_) => experts.push((0, build(0, 1, 0, Input::Plain)?)),
+        Some(_) => experts.push((0, build(0, 1, 0, Input::Plain, 0)?)),
         None => {
             for lpr in EXPERT_LPR.into_iter().filter(|&l| l <= LANES) {
-                experts.push((lpr, build(0, 1, lpr, Input::Plain)?));
+                experts.push((lpr, build(0, 1, lpr, Input::Plain, 0)?));
             }
         }
     }
     Ok(Matvec {
         pipelines,
+        small,
         experts,
         rows_per_group: match kind.matmul_type {
-            Some(_) => MATMUL_TILE_ROWS,
+            Some(_) => tile_rows,
             None => waves * rows,
+        },
+        cols_per_group: match small_cols != tile_cols {
+            true => (tile_cols, small_cols),
+            false => (tile_cols, tile_cols),
         },
     })
 }
@@ -168,12 +193,18 @@ impl Kernels {
             p.bind_buffers(bufs);
             Ok(p)
         };
+        let tensor = has_tensor_units(ctx);
+        let (matmul, tile) = match tensor {
+            true => ("matmul", MATMUL_TILE),
+            false => ("matmul_simd", SIMD_MATMUL_TILE),
+        };
         let kind = |name, dual_view, matmul_type, tactic| Kind {
             name,
             dual_view,
             matmul_type,
             tactic,
             folds: false,
+            tile,
         };
         let decode = |name, dual_view, tactic, folds| {
             matvec(
@@ -188,8 +219,6 @@ impl Kernels {
         };
         let w0 = &weights[0];
         let mm = (0, 0);
-        let tensor = has_tensor_units(ctx);
-        let matmul = if tensor { "matmul" } else { "matmul_simd" };
         Ok(Self {
             decode: [
                 decode("matvec_q8_0", true, Q8_0_TACTIC, true)?,
@@ -263,6 +292,15 @@ impl Kernels {
 impl Matvec {
     pub fn pipeline(&self, accum: bool) -> &Pipeline {
         &self.pipelines[accum as usize]
+    }
+
+    /// The batched pipeline for a step of `tokens` tokens, with the tokens
+    /// in one of its tiles.
+    pub fn batch_pipeline(&self, accum: bool, tokens: u32) -> (&Pipeline, u32) {
+        match tokens as usize <= SMALL_BATCH && !self.small.is_empty() {
+            true => (&self.small[accum as usize], self.cols_per_group.1),
+            false => (&self.pipelines[accum as usize], self.cols_per_group.0),
+        }
     }
 
     /// Whether the decode pipelines can fold a norm or the silu gate into
