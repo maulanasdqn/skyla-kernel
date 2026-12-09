@@ -7,11 +7,12 @@ Skyla Kernel runs large language models (LLMs) from GGUF files, written in Rust 
 | Macs with Apple silicon, iPhones, iPads | GPU engine | Metal, with the Metal 4 tensor units for prompts |
 | RISC-V boards with RVV 1.0 (for example SpacemiT K1) | CPU forward pass | RVV 1.0 assembly, with int8 matrix-vector products |
 | x86-64 CPUs with AVX2 and FMA | CPU forward pass | AVX2 assembly, with int8 matrix-vector products |
+| Android phones and other 64-bit ARM CPUs with SDOT (not Apple) | CPU forward pass | NEON assembly, with int8 matrix-vector products |
 
 The GPU engine compiles a specialized kernel for each model shape when the model loads.
 It records each forward pass once and replays it for each token.
 A plain CPU reference checks the output of each GPU kernel.
-The same CPU code runs on RISC-V and x86-64, where assembly kernels do its vector work.
+The same CPU code runs on RISC-V, x86-64 and 64-bit ARM, where assembly kernels do its vector work.
 
 ## Results
 
@@ -302,7 +303,7 @@ Qwen3-0.6B, Qwen3.5-0.8B, Qwen3-4B, and Qwen3-30B-A3B match the reference on eac
 | `skyla-engine` | The weight planner, the activation buffer, the KV cache layouts, the decode, prompt and verify graphs, and speculative decoding |
 | `skyla-gguf` | The GGUF reader, with dequantization of F32, F16, Q8_0, Q4_K, and Q6_K |
 | `skyla-ref` | The f32 CPU reference and the RoPE tables. It is also the CPU forward pass: a thread pool and a batched prompt pass |
-| `skyla-simd` | The assembly kernels of the CPU path: RVV 1.0 on RISC-V, AVX2 on x86-64 |
+| `skyla-simd` | The assembly kernels of the CPU path: RVV 1.0 on RISC-V, AVX2 on x86-64, NEON with SDOT on 64-bit ARM |
 
 The rules for a Metal kernel are in [skyla-metal/kernels/CONVENTIONS.md](skyla-metal/kernels/CONVENTIONS.md).
 The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md).

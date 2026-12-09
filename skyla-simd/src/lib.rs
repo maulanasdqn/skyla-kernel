@@ -1,7 +1,8 @@
 //! SIMD kernels for the CPU path.
 //!
 //! The kernels are assembly in `asm/`: RVV 1.0 on 64-bit RISC-V (only the
-//! V extension), and AVX2 with FMA on x86-64. A matrix-vector product first
+//! V extension), AVX2 with FMA on x86-64, and NEON with SDOT on 64-bit ARM
+//! outside Apple. A matrix-vector product first
 //! quantizes the vector to int8 ([`Q8`]), then multiplies each weight row
 //! with it in integers, as llama.cpp does. Rust unpacks the f16 and 6-bit block scales, and the
 //! assembly does the vector work. On other CPUs, [`Q8::quantize`] returns
@@ -11,7 +12,14 @@ use skyla_gguf::{q4k_scales_mins, DType};
 
 /// The functions of one kernel set. Each backend module exports them under
 /// these names, with the C or System V calling convention of its assembly.
-#[cfg_attr(not(any(target_arch = "riscv64", target_arch = "x86_64")), allow(unused_macros))]
+#[cfg_attr(
+    not(any(
+        target_arch = "riscv64",
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", not(target_vendor = "apple"))
+    )),
+    allow(unused_macros)
+)]
 macro_rules! kernels {
     ($abi:literal, $prefix:ident) => {
         extern $abi {
@@ -65,19 +73,21 @@ macro_rules! kernels {
 /// RVV 1.0 on 64-bit RISC-V Linux.
 #[cfg(target_arch = "riscv64")]
 mod arch {
-    core::arch::global_asm!(include_str!("../asm/riscv/quantize_q8.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/dot_q8_0.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/dot_q4k.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/dot_q6k.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/dot_f32.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/axpy_f32.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/dot_q8_0_many.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/dot_q4k_many.S"));
-    core::arch::global_asm!(include_str!("../asm/riscv/dot_q6k_many.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/quantize_q8.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q8_0.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q4k.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q6k.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_f32.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/axpy_f32.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q8_0_many.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q4k_many.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q6k_many.S"), options(raw));
 
     kernels!("C", skyla_rv_);
 
     pub const NAME: &str = "RISC-V vector kernels";
+    /// Whether the Q8_0 kernels read the f16 row scales themselves.
+    pub const Q8_0_ROW_SCALES: bool = false;
     /// Scratch values for each vector in the many-token kernels: out[t] only.
     pub const OUT_LANES: usize = 1;
 
@@ -112,19 +122,20 @@ mod arch {
 /// convention on every OS, so it needs no Windows variant.
 #[cfg(target_arch = "x86_64")]
 mod arch {
-    core::arch::global_asm!(include_str!("../asm/x86/quantize_q8.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/dot_q8_0.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/dot_q4k.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/dot_q6k.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/dot_f32.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/axpy_f32.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/dot_q8_0_many.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/dot_q4k_many.S"));
-    core::arch::global_asm!(include_str!("../asm/x86/dot_q6k_many.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/quantize_q8.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q8_0.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q4k.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q6k.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_f32.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/axpy_f32.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q8_0_many.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q4k_many.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q6k_many.S"), options(raw));
 
     kernels!("sysv64", skyla_x86_);
 
     pub const NAME: &str = "AVX2 kernels";
+    pub const Q8_0_ROW_SCALES: bool = false;
     /// Scratch values for each vector in the many-token kernels: an 8-lane
     /// accumulator, whose sum the kernel leaves in the first lane.
     pub const OUT_LANES: usize = 8;
@@ -134,12 +145,47 @@ mod arch {
     }
 }
 
+/// NEON with the dot-product extension (SDOT) on 64-bit ARM, as on Android
+/// phones. Apple CPUs keep the portable code, because the CPU reference
+/// that checks the Metal kernels must stay exact there.
+#[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
+mod arch {
+    core::arch::global_asm!(include_str!("../asm/aarch64/quantize_q8.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_q8_0.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_q4k.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_q6k.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_f32.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/axpy_f32.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_q8_0_many.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_q4k_many.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_q6k_many.S"), options(raw));
+
+    kernels!("C", skyla_a64_);
+
+    pub const NAME: &str = "NEON dot-product kernels";
+    /// The Q8_0 kernels convert the f16 row scales themselves and take the
+    /// vector scales, so a row is one call.
+    pub const Q8_0_ROW_SCALES: bool = true;
+    /// Scratch values for each vector in the many-token kernels: two 4-lane
+    /// accumulators, whose sum the kernel leaves in the first lane.
+    pub const OUT_LANES: usize = 8;
+
+    pub fn probe() -> bool {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+}
+
 /// Other CPUs have no kernels. [`available`] is false there, so nothing
 /// calls these.
-#[cfg(not(any(target_arch = "riscv64", target_arch = "x86_64")))]
+#[cfg(not(any(
+    target_arch = "riscv64",
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", not(target_vendor = "apple"))
+)))]
 #[allow(clippy::too_many_arguments)]
 mod arch {
     pub const NAME: &str = "";
+    pub const Q8_0_ROW_SCALES: bool = false;
     pub const OUT_LANES: usize = 1;
 
     pub fn probe() -> bool {
@@ -318,6 +364,12 @@ impl Q8 {
     }
 
     fn dot_q8_0(&self, row: &[u8]) -> f32 {
+        if arch::Q8_0_ROW_SCALES {
+            let blocks = row.len() / 34;
+            // SAFETY: the CPU has the kernels; the row has `blocks` blocks, and
+            // qs and d hold the vector for them.
+            return unsafe { arch::dot_q8_0(row.as_ptr(), self.qs.as_ptr(), self.d.as_ptr(), blocks) };
+        }
         let mut sum = 0.0;
         let chunks = row.chunks(34 * Q8_0_CHUNK).zip(self.qs.chunks(BLOCK * Q8_0_CHUNK));
         for ((r, xq), xd) in chunks.zip(self.d.chunks(Q8_0_CHUNK)) {
@@ -415,6 +467,27 @@ impl Q8Rows {
     }
 
     fn dot_q8_0(&self, row: &[u8], tmp: &mut [f32], out: &mut [f32]) {
+        if arch::Q8_0_ROW_SCALES {
+            // SAFETY: the CPU has the kernels; each of the rows() vectors has the
+            // values and scales of all the row blocks, and tmp has OUT_LANES
+            // values for each vector.
+            unsafe {
+                arch::dot_q8_0_many(
+                    row.as_ptr(),
+                    self.q.qs.as_ptr(),
+                    self.n,
+                    out.len(),
+                    std::ptr::null(),
+                    self.q.d.as_ptr(),
+                    row.len() / 34,
+                    tmp.as_mut_ptr(),
+                )
+            };
+            out.iter_mut()
+                .zip(tmp.iter().step_by(arch::OUT_LANES))
+                .for_each(|(o, t)| *o += t);
+            return;
+        }
         for (c, r) in row.chunks(34 * Q8_0_CHUNK).enumerate() {
             let mut wd = [0.0f32; Q8_0_CHUNK];
             let blocks = r.as_chunks::<34>().0;
