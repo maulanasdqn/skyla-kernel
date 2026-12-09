@@ -1,7 +1,7 @@
 use crate::arena::{Arena, BATCH, SMALL_BATCH};
 use crate::gpu::{Context, Recording};
 use crate::graph::{self, Mode};
-use crate::kernels::{prefill_shape, Kernels, MOE_EXPERTS, MOE_SLOTS};
+use crate::kernels::{prefill_shape, Kernels, MOE_EXPERTS, MOE_SLOTS, VERIFY_TOKENS};
 use crate::kv::KvPrecision;
 use crate::weights::Weights;
 use anyhow::{anyhow, ensure, Result};
@@ -14,6 +14,9 @@ pub struct Engine<'g> {
     prefill: [Recording; 2],
     /// The prefill step that ran last.
     last_prefill: usize,
+    /// The verify step of speculative decoding. Only models whose state is
+    /// the KV cache alone have it, because `rewind` must undo a step.
+    verify: Option<Recording>,
     pub(crate) kernels: Kernels,
     pub(crate) arena: Arena,
     pub(crate) weights: Weights,
@@ -61,11 +64,24 @@ impl<'g> Engine<'g> {
             .map(|batch| graph::record(&ctx, &kernels, &weights, &arena, &config, Mode::Prefill(batch), profile));
         let [small, large] = prefill;
         let prefill = [small?, large?];
+        let verify = match config.ssm.is_none() && config.n_expert == 0 {
+            true => Some(graph::record(
+                &ctx,
+                &kernels,
+                &weights,
+                &arena,
+                &config,
+                Mode::Verify,
+                profile,
+            )?),
+            false => None,
+        };
 
         let mut engine = Self {
             decode,
             prefill,
             last_prefill: 0,
+            verify,
             kernels,
             arena,
             weights,
@@ -160,6 +176,43 @@ impl<'g> Engine<'g> {
             self.pos += chunk.len() as u32;
         }
         self.logits()
+    }
+
+    /// Whether this model can run `verify` and `rewind`.
+    pub fn can_verify(&self) -> bool {
+        self.verify.is_some()
+    }
+
+    /// Runs up to VERIFY_TOKENS tokens in one step and returns the logits
+    /// after each of them, `n_vocab` values for each token.
+    pub fn verify(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        ensure!(
+            (1..=VERIFY_TOKENS).contains(&tokens.len()),
+            "a verify step takes 1 to {VERIFY_TOKENS} tokens"
+        );
+        self.load(tokens)?;
+        let step = self
+            .verify
+            .as_ref()
+            .ok_or_else(|| anyhow!("this model has no verify step"))?;
+        self.ctx.replay(step)?;
+        self.pos += tokens.len() as u32;
+        let all = self
+            .arena
+            .buffer
+            .as_f32()
+            .ok_or_else(|| anyhow!("arena is not mapped"))?;
+        let start = self.arena.logits as usize;
+        Ok(&all[start..start + tokens.len() * self.config.n_vocab])
+    }
+
+    /// Moves back to position `pos`. The KV cache entries after it are
+    /// written again by the next steps.
+    pub fn rewind(&mut self, pos: u32) -> Result<()> {
+        ensure!(self.verify.is_some(), "this model cannot rewind");
+        ensure!(pos <= self.pos, "cannot rewind forward from {} to {pos}", self.pos);
+        self.pos = pos;
+        Ok(())
     }
 
     /// Replays the smallest prefill step that holds `tokens` tokens.

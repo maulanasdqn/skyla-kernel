@@ -1,6 +1,6 @@
 use crate::arena::{Arena, ATTENTION_CHUNK, BATCH};
 use crate::gpu::{Context, Recorder, Recording};
-use crate::kernels::{Input, Kernels, ATTENTION_HEADS, DECODE_CHUNK, DECODE_GROUPS};
+use crate::kernels::{Input, Kernels, ATTENTION_HEADS, DECODE_CHUNK, DECODE_GROUPS, VERIFY_TOKENS};
 use crate::weights::{Attention, DeltaNet, LayerWeights, Mixer, QMatrix, Weights};
 use anyhow::Result;
 use skyla_gguf::DType;
@@ -38,7 +38,7 @@ impl Graph<'_> {
         let (pipeline, cols) = match input {
             Input::Plain if batched => {
                 let (pipeline, tile_cols) = mv.batch_pipeline(accum, self.b);
-                (pipeline, self.b / tile_cols)
+                (pipeline, self.b.div_ceil(tile_cols))
             }
             Input::Plain => (mv.pipeline(accum), 1),
             _ => {
@@ -283,6 +283,8 @@ pub enum Mode {
     Prefill(usize),
     /// The first layers of a full prefill step.
     Prefix(usize),
+    /// A verify step of up to VERIFY_TOKENS tokens, with the logits after each.
+    Verify,
 }
 
 pub fn record(
@@ -304,6 +306,7 @@ pub fn record(
             Mode::Decode => 1,
             Mode::Prefill(batch) => batch as u32,
             Mode::Prefix(_) => BATCH as u32,
+            Mode::Verify => VERIFY_TOKENS as u32,
         };
         let g = Graph { r, k, a, c, batched, b };
         for (l, lw) in w.layers.iter().enumerate().take(upto.unwrap_or(usize::MAX)) {
@@ -311,6 +314,15 @@ pub fn record(
         }
         if upto.is_some() {
             r.host_barrier();
+            return;
+        }
+        if matches!(mode, Mode::Verify) {
+            g.rmsnorm(a.x, w.out_norm, a.n, b);
+            g.stage("rmsnorm");
+            let x = g.input((a.n, a.s_embd), c.n_embd, 1);
+            g.matvec(w.output, x, (a.logits, c.n_vocab as u32), false, true);
+            r.host_barrier();
+            r.mark("matvec output");
             return;
         }
         let src = match batched {

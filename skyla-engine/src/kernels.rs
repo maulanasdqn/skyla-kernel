@@ -15,6 +15,11 @@ pub const DECODE_GROUPS: u32 = 128;
 pub const ATTENTION_HEADS: u32 = 4;
 pub const Q8_0_TACTIC: (u32, u32) = (4, 2);
 pub const KQUANT_TACTIC: (u32, u32) = (8, 1);
+/// The most tokens in one verify step of speculative decoding.
+pub const VERIFY_TOKENS: usize = 8;
+/// Tokens in one tile of the tensor matmul for a verify step. 16 is the
+/// smallest tile of the kernel.
+const VERIFY_TILE: u32 = 16;
 /// Rows and tokens in one tile of the tensor matmul. A step of SMALL_BATCH
 /// tokens uses the small token tile, so a short prompt computes fewer
 /// unused tokens.
@@ -43,6 +48,8 @@ pub struct Matvec {
     pipelines: Vec<Pipeline>,
     /// The batched pipelines for a step of SMALL_BATCH tokens.
     small: Vec<Pipeline>,
+    /// The tensor matmul pipelines for a verify step of VERIFY_TOKENS tokens.
+    verify: Vec<Pipeline>,
     experts: Vec<(u32, Pipeline)>,
     pub rows_per_group: u32,
     /// Tokens in one tile of the batched pipelines and of the small ones.
@@ -125,6 +132,10 @@ fn matvec(ctx: &Context, kind: Kind, weights: &[Buffer], a: &Buffer) -> Result<M
         true => plain(small_cols)?,
         false => Vec::new(),
     };
+    let verify = match kind.matmul_type.is_some() && kind.name == "matmul" {
+        true => plain(VERIFY_TILE)?,
+        false => Vec::new(),
+    };
     let mut experts = Vec::new();
     match kind.matmul_type {
         Some(_) => experts.push((0, build(0, 1, 0, Input::Plain, 0)?)),
@@ -137,6 +148,7 @@ fn matvec(ctx: &Context, kind: Kind, weights: &[Buffer], a: &Buffer) -> Result<M
     Ok(Matvec {
         pipelines,
         small,
+        verify,
         experts,
         rows_per_group: match kind.matmul_type {
             Some(_) => tile_rows,
@@ -297,7 +309,11 @@ impl Matvec {
     /// The batched pipeline for a step of `tokens` tokens, with the tokens
     /// in one of its tiles.
     pub fn batch_pipeline(&self, accum: bool, tokens: u32) -> (&Pipeline, u32) {
-        match tokens as usize <= SMALL_BATCH && !self.small.is_empty() {
+        let tokens = tokens as usize;
+        if tokens <= VERIFY_TOKENS && !self.verify.is_empty() {
+            return (&self.verify[accum as usize], VERIFY_TILE);
+        }
+        match tokens <= SMALL_BATCH && !self.small.is_empty() {
             true => (&self.small[accum as usize], self.cols_per_group.1),
             false => (&self.pipelines[accum as usize], self.cols_per_group.0),
         }

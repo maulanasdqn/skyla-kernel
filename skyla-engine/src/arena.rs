@@ -1,4 +1,5 @@
 use crate::gpu::{Buffer, Context};
+use crate::kernels::VERIFY_TOKENS;
 use crate::kv::{KvLayout, KvPrecision};
 use anyhow::{ensure, Result};
 use skyla_ref::Config;
@@ -113,7 +114,7 @@ impl Arena {
         let part = l.single((s_part * BATCH).max(part_head * n_split as usize));
         let s_part = s_part as u32;
         let last = l.single(c.n_embd);
-        let logits = l.single(c.n_vocab);
+        let logits = l.single(c.n_vocab * VERIFY_TOKENS);
         let stride = c.n_ff_expert.next_multiple_of(64);
         let slots = c.n_expert_used * BATCH;
         let moe = MoeRegions {
