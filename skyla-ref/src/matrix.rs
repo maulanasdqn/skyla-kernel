@@ -67,4 +67,43 @@ impl<'a> Matrix<'a> {
             .with_min_len(16)
             .for_each_init(|| vec![0.0f32; self.n_in], |row, (r, yi)| *yi = self.dot(r, x, q8, row));
     }
+
+    /// ys = W xs for each row of xs, with n_in values in each. Each weight
+    /// row is multiplied with all of them while it is in the cache, so a
+    /// prompt reads the weights once. The results are the same as matvec.
+    pub fn matmul(&self, xs: &[f32], ys: &mut [f32]) {
+        let t = xs.len() / self.n_in;
+        assert_eq!((xs.len(), ys.len()), (t * self.n_in, t * self.n_out));
+        if t == 1 {
+            return self.matvec(xs, ys);
+        }
+        let int = matches!(self.dtype, DType::Q8_0 | DType::Q4K | DType::Q6K);
+        let q8: Option<Vec<Q8>> = xs
+            .chunks(self.n_in)
+            .map(Q8::quantize)
+            .collect::<Option<_>>()
+            .filter(|_| int);
+        let mut by_row = vec![0.0f32; t * self.n_out];
+        by_row.par_chunks_mut(t).enumerate().with_min_len(4).for_each_init(
+            || vec![0.0f32; self.n_in],
+            |w, (r, out)| match &q8 {
+                Some(q8) => {
+                    for (o, q) in out.iter_mut().zip(q8) {
+                        *o = q.dot(self.dtype, self.bytes(r)).expect("dtype has a kernel");
+                    }
+                }
+                None => {
+                    self.row(r, w);
+                    for (o, x) in out.iter_mut().zip(xs.chunks(self.n_in)) {
+                        *o = w.iter().zip(x).map(|(a, b)| a * b).sum();
+                    }
+                }
+            },
+        );
+        for (r, col) in by_row.chunks(t).enumerate() {
+            for (i, &v) in col.iter().enumerate() {
+                ys[i * self.n_out + r] = v;
+            }
+        }
+    }
 }

@@ -118,7 +118,7 @@ Rust unpacks the f16 and 6-bit block scales. The assembly does the vector work.
 | Detection | The Linux `riscv_hwprobe` system call, Linux 6.4 or later |
 | Without V | The CPU forward pass uses its portable Rust code |
 
-The GPU engine does not run on RISC-V. Use the `skyla-cpu` command of [skyla-platform](https://github.com/maulanasdqn/skyla-platform) for a chat. It runs the CPU forward pass with a thread pool on all cores.
+The GPU engine does not run on RISC-V. Use the `skyla-cpu` command of [skyla-platform](https://github.com/maulanasdqn/skyla-platform) for a chat. It runs the CPU forward pass with a thread pool on all cores. A prompt runs in batches of up to 128 tokens: each weight row is multiplied with all the tokens while it is in the cache, so the prompt reads the weights once.
 
 1. Add the target:
 

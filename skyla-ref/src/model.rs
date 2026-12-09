@@ -122,39 +122,87 @@ impl<'a> Model<'a> {
         logits
     }
 
+    /// Runs `tokens` in one batched pass and returns the logits after the
+    /// last one. Each weight matrix is read once for all the tokens. Models
+    /// with linear attention run one token at a time, because its state is
+    /// sequential.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Vec<f32> {
+        assert!(!tokens.is_empty(), "prefill needs at least one token");
+        if self.config.ssm.is_some() || tokens.len() == 1 {
+            return tokens.iter().map(|&t| self.forward(t)).last().unwrap_or_default();
+        }
+        let c = self.config.clone();
+        let e = c.n_embd;
+        let mut x = vec![0.0f32; tokens.len() * e];
+        for (row, &t) in x.chunks_mut(e).zip(tokens) {
+            self.token_embd.row(t as usize, row);
+        }
+        let mut n = vec![0.0f32; x.len()];
+        let mut o = vec![0.0f32; x.len()];
+        for l in 0..self.layers.len() {
+            for (n, x) in n.chunks_mut(e).zip(x.chunks(e)) {
+                rmsnorm(x, &self.layers[l].attn_norm, c.eps, n);
+            }
+            self.attention(l, &n, &mut o);
+            x.iter_mut().zip(&o).for_each(|(x, o)| *x += o);
+            let layer = &self.layers[l];
+            for (n, x) in n.chunks_mut(e).zip(x.chunks(e)) {
+                rmsnorm(x, &layer.ffn_norm, c.eps, n);
+            }
+            layer.ffn.forward(&n, &mut o);
+            x.iter_mut().zip(&o).for_each(|(x, o)| *x += o);
+        }
+
+        let mut last = vec![0.0f32; e];
+        rmsnorm(&x[x.len() - e..], &self.output_norm, c.eps, &mut last);
+        let mut logits = vec![0.0f32; c.n_vocab];
+        self.output.matvec(&last, &mut logits);
+        self.pos += tokens.len();
+        logits
+    }
+
+    /// Attention for one or more tokens at positions pos, pos + 1, ...: n
+    /// holds n_embd values for each. Each token attends to the keys up to
+    /// its own position.
     fn attention(&mut self, l: usize, n: &[f32], out: &mut [f32]) {
         let c = &self.config;
         let Mixer::Attention(at) = &self.layers[l].mixer else {
             unreachable!("attention on a recurrent layer");
         };
+        let tokens = n.len() / c.n_embd;
         let hd = c.head_dim;
         let kv_dim = c.n_head_kv * hd;
         let q_width = if c.attn_gate { 2 * hd } else { hd };
-        let mut qg = vec![0.0f32; c.n_head * q_width];
-        let mut k = vec![0.0f32; kv_dim];
-        let mut v = vec![0.0f32; kv_dim];
-        at.wq.matvec(n, &mut qg);
-        at.wk.matvec(n, &mut k);
-        at.wv.matvec(n, &mut v);
-        for h in qg.chunks_mut(q_width) {
-            rmsnorm_inplace(&mut h[..hd], &at.q_norm, c.eps);
-            rope_neox(&mut h[..c.n_rot], self.pos, &c.rope_freqs, c.rope_mscale);
-        }
-        for h in k.chunks_mut(hd) {
-            rmsnorm_inplace(h, &at.k_norm, c.eps);
-            rope_neox(&mut h[..c.n_rot], self.pos, &c.rope_freqs, c.rope_mscale);
+        let q_row = c.n_head * q_width;
+        let mut qg = vec![0.0f32; tokens * q_row];
+        let mut k = vec![0.0f32; tokens * kv_dim];
+        let mut v = vec![0.0f32; tokens * kv_dim];
+        at.wq.matmul(n, &mut qg);
+        at.wk.matmul(n, &mut k);
+        at.wv.matmul(n, &mut v);
+        for (t, (qt, kt)) in qg.chunks_mut(q_row).zip(k.chunks_mut(kv_dim)).enumerate() {
+            let pos = self.pos + t;
+            for h in qt.chunks_mut(q_width) {
+                rmsnorm_inplace(&mut h[..hd], &at.q_norm, c.eps);
+                rope_neox(&mut h[..c.n_rot], pos, &c.rope_freqs, c.rope_mscale);
+            }
+            for h in kt.chunks_mut(hd) {
+                rmsnorm_inplace(h, &at.k_norm, c.eps);
+                rope_neox(&mut h[..c.n_rot], pos, &c.rope_freqs, c.rope_mscale);
+            }
         }
         self.k_cache[l].extend_from_slice(&k);
         self.v_cache[l].extend_from_slice(&v);
 
         let n_rep = c.n_head / c.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
-        let mut attn = vec![0.0f32; c.n_head * hd];
-        let (keys, values, n_pos) = (&self.k_cache[l], &self.v_cache[l], self.pos + 1);
-        attn.par_chunks_mut(hd).enumerate().for_each(|(h, oh)| {
+        let mut attn = vec![0.0f32; tokens * c.n_head * hd];
+        let (keys, values, start) = (&self.k_cache[l], &self.v_cache[l], self.pos);
+        attn.par_chunks_mut(hd).enumerate().for_each(|(i, oh)| {
+            let (t, h) = (i / c.n_head, i % c.n_head);
             let base = (h / n_rep) * hd;
-            let qh = &qg[h * q_width..][..hd];
-            let mut scores: Vec<f32> = (0..n_pos)
+            let qh = &qg[t * q_row + h * q_width..][..hd];
+            let mut scores: Vec<f32> = (0..start + t + 1)
                 .map(|p| dot(qh, &keys[p * kv_dim + base..][..hd]) * scale)
                 .collect();
             softmax(&mut scores);
@@ -162,10 +210,10 @@ impl<'a> Model<'a> {
                 skyla_riscv::axpy(oh, w, &values[p * kv_dim + base..][..hd]);
             }
             if c.attn_gate {
-                let gate = &qg[h * q_width + hd..][..hd];
+                let gate = &qg[t * q_row + h * q_width + hd..][..hd];
                 oh.iter_mut().zip(gate).for_each(|(o, g)| *o *= sigmoid(*g));
             }
         });
-        at.wo.matvec(&attn, out);
+        at.wo.matmul(&attn, out);
     }
 }
