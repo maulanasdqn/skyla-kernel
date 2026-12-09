@@ -1,0 +1,10 @@
+[package]
+name = "skyla-riscv"
+description = "RISC-V vector (RVV 1.0) assembly kernels for the Skyla CPU path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+half.workspace = true
+skyla-gguf.workspace = true

@@ -18,10 +18,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: aarch64-apple-ios, aarch64-apple-ios-sim
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, riscv64gc-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo build --release
       - run: cargo clippy --target aarch64-apple-ios -- -D warnings
       - run: cargo build --release --target aarch64-apple-ios-sim
+      - run: cargo clippy --target riscv64gc-unknown-linux-musl -p skyla-riscv -p skyla-ref --all-targets -- -D warnings
+      - run: cargo build --release --target riscv64gc-unknown-linux-musl -p skyla-riscv -p skyla-ref --example generate
+        env:
+          RUSTFLAGS: -C linker=rust-lld -C target-feature=+crt-static -C link-self-contained=yes

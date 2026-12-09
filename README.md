@@ -1,7 +1,8 @@
 # Skyla Kernel
 
 Skyla Kernel runs large language models (LLMs) on the GPU of Apple devices: Macs with Apple silicon, iPhones, and iPads.
-It uses Metal only.
+It uses Metal.
+On a RISC-V CPU with the vector extension, the CPU forward pass uses RVV 1.0 assembly kernels.
 
 Skyla compiles a specialized kernel for each model shape when the model loads.
 It records each forward pass once and replays it for each token.
@@ -94,6 +95,49 @@ Speeds on an iPhone 17 Pro (A19 Pro GPU), with a 521-token prompt, in tok/s:
 | Qwen3-4B-2507, an abliterated fine-tune, Q4_K_M | 24.2 | 444 |
 
 We measured these speeds before the change to the prompt matmul tile. The iOS app in skyla-platform measures them. Set `SKYLA_BENCH_MODEL` to a model file in the Documents folder of the app.
+
+## RISC-V
+
+The `skyla-riscv` crate holds RVV 1.0 assembly kernels in `skyla-riscv/asm/`.
+They compute the dot product of one Q8_0, Q4_K, or Q6_K row with an f32 vector.
+On RISC-V, the CPU forward pass in `skyla-ref` uses them for each matrix-vector product.
+
+| Item | Value |
+|---|---|
+| Target | `riscv64gc-unknown-linux-musl` (tested) |
+| Extensions | RV64GC and V (RVV 1.0). The kernels work with each vector length from 128 bits. |
+| Detection | The Linux `riscv_hwprobe` system call, Linux 6.4 or later |
+| Without V | The CPU forward pass uses its portable Rust code |
+
+The GPU engine does not run on RISC-V. Use the `generate` example of `skyla-ref`:
+
+1. Add the target:
+
+   ```sh
+   rustup target add riscv64gc-unknown-linux-musl
+   ```
+
+2. Build a static binary. The Rust linker and the musl files that come with the target are sufficient:
+
+   ```sh
+   export RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C link-self-contained=yes"
+   cargo build --release --target riscv64gc-unknown-linux-musl -p skyla-ref --example generate
+   ```
+
+3. Copy `target/riscv64gc-unknown-linux-musl/release/examples/generate` to the board, then run it:
+
+   ```sh
+   ./generate path/to/model.gguf 785,6722,315,9625,374 8
+   ```
+
+To test without a board, run the binaries in QEMU user mode on Linux:
+
+```sh
+cargo test --release --target riscv64gc-unknown-linux-musl -p skyla-riscv --no-run
+qemu-riscv64 -cpu rv64,v=true,vlen=256 target/riscv64gc-unknown-linux-musl/release/deps/skyla_riscv-<hash>
+```
+
+The kernel tests compare each kernel with the dequantized row. They pass in QEMU 8.2 with vector lengths of 128, 256, and 1 024 bits.
 
 ## Quick start
 
@@ -195,13 +239,15 @@ Qwen3-0.6B, Qwen3.5-0.8B, Qwen3-4B, and Qwen3-30B-A3B match the reference on eac
 | `skyla-engine` | The weight planner, the activation buffer, the KV cache layouts, and the decode and prompt graphs |
 | `skyla-gguf` | The GGUF reader, with dequantization of F32, F16, Q8_0, Q4_K, and Q6_K |
 | `skyla-ref` | The f32 CPU reference and the RoPE tables |
+| `skyla-riscv` | The RVV 1.0 assembly kernels for the CPU path on RISC-V |
 
 The rules for a Metal kernel are in [skyla-metal/kernels/CONVENTIONS.md](skyla-metal/kernels/CONVENTIONS.md).
 The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md).
 
 ## Limitations
 
-- Skyla runs only on Apple GPUs. We removed the Vulkan backend for other GPUs in December 2026.
+- The GPU engine runs only on Apple GPUs. We removed the Vulkan backend for other GPUs in December 2026.
+- On RISC-V, only the CPU forward pass runs. It has no KV cache quantization and no batched prompt step.
 - Prompt processing is slower than MLX: 88 to 96% of its speed.
 - Prompt speed drops at long context. Qwen3-4B processes 1 262 tok/s at 512 tokens and 930 tok/s at 3 584 tokens.
 - A hot or charging MacBook can be up to 30% slower. Compare speeds only from runs that alternate after a cool-down.

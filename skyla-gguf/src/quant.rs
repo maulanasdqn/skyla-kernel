@@ -37,7 +37,8 @@ pub fn dequantize(dtype: DType, src: &[u8], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
-fn q4k_scale_min(j: usize, s: &[u8]) -> (u8, u8) {
+/// The 6-bit scale and min of sub-block `j` from the 12 packed bytes of a Q4_K block.
+pub fn q4k_scale_min(j: usize, s: &[u8]) -> (u8, u8) {
     if j < 4 {
         (s[j] & 63, s[j + 4] & 63)
     } else {

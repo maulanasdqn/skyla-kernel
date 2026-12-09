@@ -178,6 +178,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "skyla-gguf",
+ "skyla-riscv",
+]
+
+[[package]]
+name = "skyla-riscv"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "skyla-gguf",
 ]
 
 [[package]]

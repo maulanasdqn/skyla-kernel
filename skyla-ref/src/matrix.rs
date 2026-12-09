@@ -35,9 +35,22 @@ impl<'a> Matrix<'a> {
         }
     }
 
+    fn bytes(&self, r: usize) -> &'a [u8] {
+        &self.data[r * self.row_bytes..(r + 1) * self.row_bytes]
+    }
+
     pub fn row(&self, r: usize, out: &mut [f32]) {
-        let bytes = &self.data[r * self.row_bytes..(r + 1) * self.row_bytes];
-        dequantize(self.dtype, bytes, out).expect("dtype checked at load");
+        dequantize(self.dtype, self.bytes(r), out).expect("dtype checked at load");
+    }
+
+    /// Row `r` times `x`. A RISC-V CPU with the vector extension uses the
+    /// `skyla-riscv` kernels; other CPUs dequantize the row into `scratch`.
+    fn dot(&self, r: usize, x: &[f32], scratch: &mut [f32]) -> f32 {
+        if let Some(v) = skyla_riscv::dot(self.dtype, self.bytes(r), x) {
+            return v;
+        }
+        self.row(r, scratch);
+        scratch.iter().zip(x).map(|(a, b)| a * b).sum()
     }
 
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
@@ -49,8 +62,7 @@ impl<'a> Matrix<'a> {
                 s.spawn(move || {
                     let mut row = vec![0.0f32; self.n_in];
                     for (i, yi) in ys.iter_mut().enumerate() {
-                        self.row(t * per + i, &mut row);
-                        *yi = row.iter().zip(x).map(|(a, b)| a * b).sum();
+                        *yi = self.dot(t * per + i, x, &mut row);
                     }
                 });
             }
