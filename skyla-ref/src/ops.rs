@@ -29,8 +29,9 @@ pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// The dot product. A RISC-V CPU with the vector extension uses its kernel.
 pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
+    skyla_riscv::dot_f32(a, b)
 }
 
 /// The index of the largest value; the last one on a tie. The maximum is

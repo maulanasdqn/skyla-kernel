@@ -1,5 +1,6 @@
 use anyhow::{ensure, Result};
 use skyla_gguf::{dequantize, DType, Gguf};
+use skyla_riscv::Q8;
 
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
@@ -43,10 +44,11 @@ impl<'a> Matrix<'a> {
         dequantize(self.dtype, self.bytes(r), out).expect("dtype checked at load");
     }
 
-    /// Row `r` times `x`. A RISC-V CPU with the vector extension uses the
-    /// `skyla-riscv` kernels; other CPUs dequantize the row into `scratch`.
-    fn dot(&self, r: usize, x: &[f32], scratch: &mut [f32]) -> f32 {
-        if let Some(v) = skyla_riscv::dot(self.dtype, self.bytes(r), x) {
+    /// Row `r` times `x`. On a RISC-V CPU with the vector extension, `q8` is
+    /// `x` in int8 and the `skyla-riscv` kernels multiply in integers. Other
+    /// CPUs dequantize the row into `scratch`.
+    fn dot(&self, r: usize, x: &[f32], q8: Option<&Q8>, scratch: &mut [f32]) -> f32 {
+        if let Some(v) = q8.and_then(|q| q.dot(self.dtype, self.bytes(r))) {
             return v;
         }
         self.row(r, scratch);
@@ -57,12 +59,14 @@ impl<'a> Matrix<'a> {
         assert_eq!((x.len(), y.len()), (self.n_in, self.n_out));
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
         let per = self.n_out.div_ceil(threads);
+        let q8 = Q8::quantize(x);
+        let q8 = q8.as_ref();
         std::thread::scope(|s| {
             for (t, ys) in y.chunks_mut(per).enumerate() {
                 s.spawn(move || {
                     let mut row = vec![0.0f32; self.n_in];
                     for (i, yi) in ys.iter_mut().enumerate() {
-                        *yi = self.dot(t * per + i, x, &mut row);
+                        *yi = self.dot(t * per + i, x, q8, &mut row);
                     }
                 });
             }

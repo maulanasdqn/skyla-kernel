@@ -160,8 +160,7 @@ impl<'a> Model<'a> {
             let oh = &mut attn[h * hd..(h + 1) * hd];
             oh.fill(0.0);
             for (p, &w) in scores.iter().enumerate() {
-                let vp = &self.v_cache[l][p * kv_dim + base..][..hd];
-                oh.iter_mut().zip(vp).for_each(|(o, v)| *o += w * v);
+                skyla_riscv::axpy(oh, w, &self.v_cache[l][p * kv_dim + base..][..hd]);
             }
             if c.attn_gate {
                 let gate = &qg[h * q_width + hd..][..hd];

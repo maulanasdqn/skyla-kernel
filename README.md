@@ -99,8 +99,17 @@ We measured these speeds before the change to the prompt matmul tile. The iOS ap
 ## RISC-V
 
 The `skyla-riscv` crate holds RVV 1.0 assembly kernels in `skyla-riscv/asm/`.
-They compute the dot product of one Q8_0, Q4_K, or Q6_K row with an f32 vector.
-On RISC-V, the CPU forward pass in `skyla-ref` uses them for each matrix-vector product.
+On RISC-V, the CPU forward pass in `skyla-ref` uses them.
+
+| Kernel | Use |
+|---|---|
+| `quantize_q8` | Quantizes the input vector of a matrix-vector product to int8, in blocks of 32 values |
+| `dot_q8_0`, `dot_q4k`, `dot_q6k` | Multiply one weight row with the int8 vector. Integer multiplies widen to 16 bits and sum to 32 bits, then one float multiply-add applies the block scales. |
+| `dot_f32` | The attention scores |
+| `axpy_f32` | The sum of the attention values |
+
+The int8 input vector is the method of llama.cpp. It changes the output of the forward pass a little.
+Rust unpacks the f16 and 6-bit block scales. The assembly does the vector work.
 
 | Item | Value |
 |---|---|
@@ -137,7 +146,7 @@ cargo test --release --target riscv64gc-unknown-linux-musl -p skyla-riscv --no-r
 qemu-riscv64 -cpu rv64,v=true,vlen=256 target/riscv64gc-unknown-linux-musl/release/deps/skyla_riscv-<hash>
 ```
 
-The kernel tests compare each kernel with the dequantized row. They pass in QEMU 8.2 with vector lengths of 128, 256, and 1 024 bits.
+The kernel tests compare each kernel with plain Rust on the same int8 vector. They pass in QEMU 8.2 with vector lengths of 128, 256, and 1 024 bits.
 
 ## Quick start
 
@@ -175,6 +184,7 @@ GGUF is the model file format of llama.cpp.
 | `skyla run <model> --tokens <ids>` | Generate tokens from token ids |
 | `skyla run <model> --tokens <ids> --check` | Compare each step with the CPU reference |
 | `skyla run <model> --tokens <ids> --profile` | Show the GPU time of each stage |
+| `skyla run <model> --tokens <ids> --draft <small model>` | Greedy speculative decoding. The output is the same as without `--draft`. |
 | `skyla probe` | Show the Metal device and its limits |
 | `skyla bench-bw` | Measure the read bandwidth of the GPU and the CPU |
 
@@ -247,6 +257,7 @@ The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md
 ## Limitations
 
 - The GPU engine runs only on Apple GPUs. We removed the Vulkan backend for other GPUs in December 2026.
+- Speculative decoding (`--draft`) is slower than plain decoding on the M5 with the Qwen3 models that we tested. A verify step of 5 tokens costs 1.7 decode steps, and Qwen3-0.6B predicts less than half of the tokens of Qwen3-4B-Instruct-2507. It works only with dense attention models.
 - On RISC-V, only the CPU forward pass runs. It has no KV cache quantization and no batched prompt step.
 - Prompt processing is slower than MLX: 88 to 96% of its speed.
 - Prompt speed drops at long context. Qwen3-4B processes 1 262 tok/s at 512 tokens and 930 tok/s at 3 584 tokens.
