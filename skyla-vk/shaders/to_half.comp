@@ -1,0 +1,26 @@
+#version 450
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// The f16 values go two to a 32-bit word, because 16-bit storage is optional.
+// dst_off and dst_stride count f16 values and are even.
+layout(std430, binding = 0) readonly buffer A { vec4 a4[]; };
+layout(std430, binding = 1) writeonly buffer H { uvec2 h2[]; };
+layout(std430, binding = 2) readonly buffer C { uint ctl[]; };
+layout(push_constant) uniform Push {
+    uint src_off;
+    uint dst_off;
+    uint n;
+    uint src_stride;
+    uint dst_stride;
+    uint per_token;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x * 4;
+    uint row = gl_WorkGroupID.y;
+    if (i >= p.n || row >= ctl[2] * p.per_token) {
+        return;
+    }
+    vec4 v = a4[(p.src_off + row * p.src_stride + i) / 4];
+    h2[(p.dst_off + row * p.dst_stride + i) / 4] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}

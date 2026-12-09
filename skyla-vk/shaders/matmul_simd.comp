@@ -1,0 +1,182 @@
+#version 450
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// Y = W X for a prompt step: a workgroup takes TM rows and TN tokens. Each
+// step dequantizes a TM x TK tile of the weights to f32 in shared memory, with
+// the matching TK values of each token, and each thread adds RT rows times CT
+// tokens. With MOE, the tokens of expert wg.y come from its slot list.
+layout(constant_id = 0) const uint TYPE = 1;
+layout(constant_id = 1) const uint ACCUM = 0;
+layout(constant_id = 2) const uint MOE = 0;
+layout(constant_id = 3) const uint X_HALF = 1;
+
+layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 1) readonly buffer D { uint wd[]; };
+layout(std430, binding = 2) readonly buffer X { uint xw[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+layout(std430, binding = 4) readonly buffer C { uint ctl[]; };
+layout(push_constant) uniform Push {
+    uint o0;
+    uint o1;
+    uint o2;
+    uint o3;
+    uint x_off;
+    uint y_off;
+    uint n_in;
+    uint n_out;
+    uint x_stride;
+    uint y_stride;
+    uint table_off;
+    uint list_off;
+    uint x_div;
+} p;
+
+// All sizes are plain constants: some mobile drivers fail on arrays sized by
+// specialization constant expressions, and move arrays with run-time indexes
+// to slow memory. Expert tiles also take 64 tokens; the engine plans 32, so
+// the extra workgroups find no tokens and return.
+const uint TM = 128;
+const uint TN = 64;
+const uint TK = 32;
+const uint NT = 256;
+const uint RT = 8;
+const uint CT = TN / (NT / (TM / RT));
+const uint WK = TK + 1;
+
+shared float ws[TM * WK];
+shared float xs[TN * WK];
+
+float half_at(uint i) {
+    vec2 v = unpackHalf2x16(wd[i >> 1]);
+    return (i & 1u) != 0 ? v.y : v.x;
+}
+
+uint ubyte(uvec4 v, uint i) {
+    return (v[i / 4] >> (8 * (i % 4))) & 255u;
+}
+
+float sbyte(uvec4 v, uint i) {
+    return float(int(ubyte(v, i) << 24) >> 24);
+}
+
+vec2 scale_min(uvec4 h, uint j) {
+    uvec4 s = uvec4(h.y, h.z, h.w, 0u);
+    if (j < 4) {
+        return vec2(float(ubyte(s, j) & 63u), float(ubyte(s, j + 4) & 63u));
+    }
+    uint sc = (ubyte(s, j + 4) & 15u) | ((ubyte(s, j - 4) >> 6) << 4);
+    uint m = (ubyte(s, j + 4) >> 4) | ((ubyte(s, j) >> 6) << 4);
+    return vec2(float(sc), float(m));
+}
+
+// The 16 values of row `row` from position s on, into ws at dst.
+void dequant(uint row, uint s, uint dst) {
+    if (TYPE == 0) {
+        uvec4 q = w[p.o0 + row * (p.n_in / 16) + s / 16];
+        float d = half_at(p.o1 + row * (p.n_in / 32) + s / 32);
+        for (uint i = 0; i < 16; i++) {
+            ws[dst + i] = d * sbyte(q, i);
+        }
+    } else if (TYPE == 1) {
+        uint sb = s / 256;
+        uint sub = (s % 256) / 32;
+        uvec4 q = w[p.o0 + row * (p.n_in / 32) + sb * 8 + (sub / 2) * 2 + (s % 32) / 16];
+        uvec4 h = w[p.o1 + row * (p.n_in / 256) + sb];
+        vec2 dm = unpackHalf2x16(h.x);
+        vec2 sm = scale_min(h, sub);
+        float d = dm.x * sm.x;
+        float m = dm.y * sm.y;
+        uint shift = (sub % 2) * 4;
+        for (uint i = 0; i < 16; i++) {
+            ws[dst + i] = d * float((ubyte(q, i) >> shift) & 15u) - m;
+        }
+    } else {
+        uint rs = row * (p.n_in / 256) + s / 256;
+        uint ph = (s % 256) / 128;
+        uint g = (s % 128) / 32;
+        uint hl = (s % 32) / 16;
+        uvec4 ql = w[p.o0 + rs * 8 + ph * 4 + (g & 1u) * 2 + hl];
+        uvec4 qh = w[p.o1 + rs * 4 + ph * 2 + hl];
+        uvec4 sc = w[p.o2 + rs];
+        float scale = half_at(p.o3 + rs) * sbyte(sc, ph * 8 + 2 * g + hl);
+        uint ns = (g / 2) * 4;
+        uint hs = 2 * g;
+        for (uint i = 0; i < 16; i++) {
+            uint q = ((ubyte(ql, i) >> ns) & 15u) | (((ubyte(qh, i) >> hs) & 3u) << 4);
+            ws[dst + i] = scale * (float(q) - 32.0);
+        }
+    }
+}
+
+float x_at(uint i) {
+    if (X_HALF != 0) {
+        vec2 v = unpackHalf2x16(xw[i >> 1]);
+        return (i & 1u) != 0 ? v.y : v.x;
+    }
+    return uintBitsToFloat(xw[i]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * TM;
+    uint e = gl_WorkGroupID.y;
+    uint n_all = MOE != 0 ? ctl[p.table_off + 2 * e] : ctl[2];
+    uint col0 = gl_WorkGroupID.z * TN;
+    if (col0 >= n_all) {
+        return;
+    }
+    uint n_tok = min(n_all - col0, TN);
+    uint list = p.list_off + col0 + (MOE != 0 ? ctl[p.table_off + 2 * e + 1] : 0);
+    uint base = MOE != 0 ? e * p.n_out : 0;
+
+    uint rg = t % (TM / RT);
+    uint cg = t / (TM / RT);
+    float acc[RT * CT];
+    for (uint i = 0; i < RT * CT; i++) {
+        acc[i] = 0.0;
+    }
+
+    uint lr = t / 2;
+    uint hk = t % 2;
+    uint grow = base + min(row0 + lr, p.n_out - 1);
+    uint xt = t / (NT / TN);
+    uint xk = (t % (NT / TN)) * (TK / (NT / TN));
+    uint xrow = MOE != 0 ? ctl[list + min(xt, n_tok - 1)] / p.x_div : col0 + min(xt, n_tok - 1);
+
+    for (uint k0 = 0; k0 < p.n_in; k0 += TK) {
+        dequant(grow, k0 + hk * 16, lr * WK + hk * 16);
+        uint xb = p.x_off + xrow * p.x_stride + k0 + xk;
+        for (uint i = 0; i < TK / (NT / TN); i++) {
+            xs[xt * WK + xk + i] = x_at(xb + i);
+        }
+        barrier();
+        for (uint k = 0; k < TK; k++) {
+            float xv[CT];
+            for (uint c = 0; c < CT; c++) {
+                xv[c] = xs[(cg * CT + c) * WK + k];
+            }
+            for (uint r = 0; r < RT; r++) {
+                float wv = ws[(rg + r * (TM / RT)) * WK + k];
+                for (uint c = 0; c < CT; c++) {
+                    acc[r * CT + c] += wv * xv[c];
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint r = 0; r < RT; r++) {
+        uint row = row0 + rg + r * (TM / RT);
+        if (row >= p.n_out) {
+            continue;
+        }
+        for (uint c = 0; c < CT; c++) {
+            uint tok = cg * CT + c;
+            if (tok < n_tok) {
+                uint col = MOE != 0 ? ctl[list + tok] : col0 + tok;
+                uint o = p.y_off + col * p.y_stride + row;
+                y[o] = ACCUM != 0 ? y[o] + acc[r * CT + c] : acc[r * CT + c];
+            }
+        }
+    }
+}

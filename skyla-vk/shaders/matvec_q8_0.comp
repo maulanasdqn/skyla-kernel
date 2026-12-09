@@ -1,0 +1,97 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// y = W x for Q8_0 rows. Each subgroup takes ROWS rows, and its lanes step
+// through the row 16 values at a time. INPUT 1 folds an RMS norm with
+// weights g into x (the sums are scaled by the inverse RMS at the end);
+// INPUT 2 reads silu(x) * up, with up at aux.
+layout(constant_id = 1) const uint ACCUM = 0;
+layout(constant_id = 2) const uint ROWS = 4;
+layout(constant_id = 3) const uint MOE = 0;
+layout(constant_id = 5) const uint INPUT = 0;
+
+layout(std430, binding = 0) readonly buffer Q { uvec4 wq[]; };
+layout(std430, binding = 1) readonly buffer D { uint wd[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+layout(std430, binding = 4) readonly buffer I { uint ids[]; };
+layout(std430, binding = 5) readonly buffer G { vec4 g[]; };
+layout(push_constant) uniform Push {
+    uint q_off;
+    uint d_off;
+    uint x_off;
+    uint y_off;
+    uint n_in;
+    uint n_out;
+    uint ids_off;
+    uint x_stride;
+    uint y_stride;
+    uint aux_off;
+    float eps;
+} p;
+
+float half_at(uint i) {
+    vec2 v = unpackHalf2x16(wd[i >> 1]);
+    return (i & 1u) != 0 ? v.y : v.x;
+}
+
+vec4 i8x4(uint w) {
+    return vec4(ivec4(uvec4(w << 24, w << 16, w << 8, w)) >> 24);
+}
+
+vec4 load_x(uint x_base, uint aux, uint i, inout float ss) {
+    vec4 v = x4[x_base + i];
+    if (INPUT == 1) {
+        ss += dot(v, v);
+        v *= g[aux + i];
+    } else if (INPUT == 2) {
+        v = v / (1.0 + exp(-v)) * x4[aux + i];
+    }
+    return v;
+}
+
+void main() {
+    uint lanes = gl_SubgroupSize;
+    uint lane = gl_SubgroupInvocationID;
+    uint first = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * ROWS;
+    if (first >= p.n_out) {
+        return;
+    }
+    uint slot = gl_WorkGroupID.y;
+    uint base = MOE != 0 ? ids[p.ids_off + slot] * p.n_out : 0;
+    uint y_off = p.y_off + slot * p.y_stride;
+    uint chunks = p.n_in / 16;
+    uint blocks = p.n_in / 32;
+    uint x_base = (p.x_off + slot * p.x_stride) / 4;
+    uint aux = p.aux_off / 4;
+
+    float acc[ROWS];
+    for (uint r = 0; r < ROWS; r++) {
+        acc[r] = 0.0;
+    }
+    float ss = 0.0;
+    for (uint c = lane; c < chunks; c += lanes) {
+        vec4 x0 = load_x(x_base, aux, c * 4, ss);
+        vec4 x1 = load_x(x_base, aux, c * 4 + 1, ss);
+        vec4 x2 = load_x(x_base, aux, c * 4 + 2, ss);
+        vec4 x3 = load_x(x_base, aux, c * 4 + 3, ss);
+        for (uint r = 0; r < ROWS; r++) {
+            uint row = base + min(first + r, p.n_out - 1);
+            uvec4 w = wq[p.q_off + row * chunks + c];
+            float s = dot(i8x4(w.x), x0) + dot(i8x4(w.y), x1) + dot(i8x4(w.z), x2) + dot(i8x4(w.w), x3);
+            acc[r] += half_at(p.d_off + row * blocks + c / 2) * s;
+        }
+    }
+
+    float rms = INPUT == 1 ? inversesqrt(subgroupAdd(ss) / float(p.n_in) + p.eps) : 1.0;
+    for (uint r = 0; r < ROWS; r++) {
+        float total = subgroupAdd(acc[r]) * rms;
+        uint row = first + r;
+        if (subgroupElect() && row < p.n_out) {
+            uint o = y_off + row;
+            y[o] = ACCUM != 0 ? y[o] + total : total;
+        }
+    }
+}

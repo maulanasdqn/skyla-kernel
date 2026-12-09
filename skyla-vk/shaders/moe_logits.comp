@@ -1,0 +1,32 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// One subgroup computes the router logit of one expert for one token.
+layout(std430, binding = 0) readonly buffer W { vec4 w4[]; };
+layout(std430, binding = 1) readonly buffer A { vec4 a4[]; };
+layout(std430, binding = 2) writeonly buffer L { float logits[]; };
+layout(push_constant) uniform Push {
+    uint x_off;
+    uint router_off;
+    uint logits_off;
+    uint n_embd;
+    uint x_stride;
+} p;
+
+void main() {
+    uint e = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = (p.router_off + e * p.n_embd) / 4;
+    uint x = (p.x_off + tok * p.x_stride) / 4;
+    float s = 0.0;
+    for (uint i = lane; i < p.n_embd / 4; i += gl_SubgroupSize) {
+        s += dot(w4[row + i], a4[x + i]);
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) {
+        logits[p.logits_off + tok * gl_NumWorkGroups.x + e] = s;
+    }
+}

@@ -1,0 +1,162 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// One workgroup takes one head of one token, one thread for each dimension.
+// Query and key heads get their RMS norm and RoPE; the queries go back in
+// place and the keys and values go to the KV cache. With q8 keys, queries and
+// keys also get the same orthonormal Hadamard transform, so that q.k does not
+// change but the outlier channels spread over all the scale blocks.
+// The cache holds f16 values two to a word, or int8 values four to a word,
+// with one f16 scale for each 32 values.
+layout(constant_id = 0) const uint K_Q8 = 0;
+layout(constant_id = 1) const uint V_Q8 = 0;
+layout(constant_id = 2) const uint HEAD_DIM = 128;
+layout(constant_id = 3) const uint N_ROT = 128;
+layout(constant_id = 4) const uint GATED = 0;
+
+layout(std430, binding = 0) readonly buffer W { float w[]; };
+layout(std430, binding = 1) buffer A { float a[]; };
+layout(std430, binding = 2) readonly buffer C { uint ctl[]; };
+layout(std430, binding = 3) buffer KV { uint kv[]; };
+layout(push_constant) uniform Push {
+    uint q_off;
+    uint k_off;
+    uint v_off;
+    uint qn_off;
+    uint kn_off;
+    uint kc_off;
+    uint vc_off;
+    uint n_head;
+    uint n_kv;
+    float eps;
+    uint rope_off;
+    float mscale;
+    uint q_stride;
+    uint kv_stride;
+    uint ks_off;
+    uint vs_off;
+    uint ctx;
+} p;
+
+const uint Q_HEAD = GATED != 0 ? 2 * HEAD_DIM : HEAD_DIM;
+
+// Fixed sizes for the largest head (256): some mobile drivers fail on
+// shared arrays sized by specialization constants.
+const uint MAX_HEAD = 256;
+shared float xs[MAX_HEAD];
+shared float partial[MAX_HEAD];
+shared float bscale[MAX_HEAD / 32];
+
+// Rounds half away from zero, as Metal's round does.
+float round_away(float x) {
+    return sign(x) * floor(abs(x) + 0.5);
+}
+
+// Writes y, the value of thread t, to row `row` of a cache: f16 at `cache`
+// (in f16 values), or int8 at `cache` (in bytes) with its scales at `scales`
+// (in f16 values).
+void store(bool q8, uint cache, uint scales, uint row, uint t, float y) {
+    uint dst = cache + row * HEAD_DIM + t;
+    xs[t] = y;
+    barrier();
+    if (!q8) {
+        if ((t & 1u) == 0) {
+            kv[dst / 2] = packHalf2x16(vec2(xs[t], xs[t + 1]));
+        }
+        return;
+    }
+    if (t % 32 == 0) {
+        float m = 0.0;
+        for (uint i = 0; i < 32; i++) {
+            m = max(m, abs(xs[t + i]));
+        }
+        bscale[t / 32] = m / 127.0;
+    }
+    barrier();
+    float s = bscale[t / 32];
+    partial[t] = s > 0.0 ? round_away(y / s) : 0.0;
+    barrier();
+    if (t % 4 == 0) {
+        uint word = 0;
+        for (uint i = 0; i < 4; i++) {
+            word |= (uint(int(partial[t + i])) & 255u) << (8 * i);
+        }
+        kv[dst / 4] = word;
+    }
+    if (t % 64 == 0) {
+        uint b = t / 32;
+        kv[(scales + row * (HEAD_DIM / 32) + b) / 2] = packHalf2x16(vec2(bscale[b], bscale[b + 1]));
+    }
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= ctl[2]) {
+        return;
+    }
+    uint t = gl_LocalInvocationID.x;
+    uint pos = ctl[1] + tok;
+    uint q_base = p.q_off + tok * p.q_stride;
+    uint k_base = p.k_off + tok * p.kv_stride;
+    uint v_base = p.v_off + tok * p.kv_stride;
+
+    if (h >= p.n_head + p.n_kv) {
+        uint vh = h - p.n_head - p.n_kv;
+        store(V_Q8 != 0, p.vc_off, p.vs_off, vh * p.ctx + pos, t, a[v_base + vh * HEAD_DIM + t]);
+        return;
+    }
+
+    bool is_q = h < p.n_head;
+    uint head = is_q ? h : h - p.n_head;
+    uint src = is_q ? q_base + head * Q_HEAD : k_base + head * HEAD_DIM;
+    uint nw = is_q ? p.qn_off : p.kn_off;
+
+    float x = a[src + t];
+    float ss = subgroupAdd(x * x);
+    if (subgroupElect()) {
+        partial[gl_SubgroupID] = ss;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; i++) {
+        total += partial[i];
+    }
+    x *= inversesqrt(total / float(HEAD_DIM) + p.eps) * w[nw + t];
+
+    xs[t] = x;
+    barrier();
+    uint half_rot = N_ROT / 2;
+    if (t < N_ROT) {
+        uint i = t < half_rot ? t : t - half_rot;
+        float angle = float(pos) * w[p.rope_off + i];
+        float c = cos(angle) * p.mscale;
+        float s = sin(angle) * p.mscale;
+        float x0 = xs[i];
+        float x1 = xs[i + half_rot];
+        x = t < half_rot ? x0 * c - x1 * s : x0 * s + x1 * c;
+    }
+    barrier();
+
+    if (K_Q8 != 0) {
+        xs[t] = x;
+        barrier();
+        for (uint d = 1; d < HEAD_DIM; d *= 2) {
+            float other = xs[t ^ d];
+            float mine = xs[t];
+            barrier();
+            xs[t] = (t & d) != 0 ? other - mine : mine + other;
+            barrier();
+        }
+        x = xs[t] * inversesqrt(float(HEAD_DIM));
+        barrier();
+    }
+
+    if (is_q) {
+        a[src + t] = x;
+    } else {
+        store(K_Q8 != 0, p.kc_off, p.ks_off, head * p.ctx + pos, t, x);
+    }
+}

@@ -1,0 +1,112 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// y = W x for Q6_K rows. Each group of LPR lanes takes ROWS rows and steps
+// through them 64 values at a time. An LPR of 32 or more means the whole
+// subgroup.
+layout(constant_id = 1) const uint ACCUM = 0;
+layout(constant_id = 2) const uint ROWS = 2;
+layout(constant_id = 3) const uint MOE = 0;
+layout(constant_id = 4) const uint SPEC_LPR = 32;
+
+layout(std430, binding = 0) readonly buffer W { uvec4 w[]; };
+layout(std430, binding = 1) readonly buffer D { uint wd[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+layout(std430, binding = 4) readonly buffer I { uint ids[]; };
+layout(push_constant) uniform Push {
+    uint ql_off;
+    uint qh_off;
+    uint sc_off;
+    uint d_off;
+    uint x_off;
+    uint y_off;
+    uint n_in;
+    uint n_out;
+    uint ids_off;
+    uint x_stride;
+    uint y_stride;
+} p;
+
+float half_at(uint i) {
+    vec2 v = unpackHalf2x16(wd[i >> 1]);
+    return (i & 1u) != 0 ? v.y : v.x;
+}
+
+vec4 q6(uint a, uint h, uint ashift, uint hshift) {
+    uvec4 lo = (uvec4(a) >> (uvec4(0, 8, 16, 24) + ashift)) & 15u;
+    uvec4 hi = (uvec4(h) >> (uvec4(0, 8, 16, 24) + hshift)) & 3u;
+    return vec4(lo | (hi << 4)) - 32.0;
+}
+
+float scale(uvec4 s, uint k) {
+    uint word = s[k / 4];
+    return float(int(word << (24 - 8 * (k & 3u))) >> 24);
+}
+
+float dot16(uint xb, uvec4 a, uvec4 h, uint ashift, uint hshift) {
+    return dot(q6(a.x, h.x, ashift, hshift), x4[xb]) + dot(q6(a.y, h.y, ashift, hshift), x4[xb + 1])
+         + dot(q6(a.z, h.z, ashift, hshift), x4[xb + 2]) + dot(q6(a.w, h.w, ashift, hshift), x4[xb + 3]);
+}
+
+float reduce(float v, uint lpr) {
+    if (lpr == gl_SubgroupSize) {
+        return subgroupAdd(v);
+    }
+    for (uint d = lpr / 2; d > 0; d /= 2) {
+        v += subgroupShuffleXor(v, d);
+    }
+    return v;
+}
+
+void main() {
+    uint lanes = gl_SubgroupSize;
+    uint lpr = SPEC_LPR >= 32 ? lanes : min(SPEC_LPR, lanes);
+    uint lane = gl_SubgroupInvocationID % lpr;
+    uint sub = gl_SubgroupInvocationID / lpr;
+    uint wave = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    uint first = (wave * (lanes / lpr) + sub) * ROWS;
+    if (lpr == lanes && first >= p.n_out) {
+        return;
+    }
+    uint slot = gl_WorkGroupID.y;
+    uint base = MOE != 0 ? ids[p.ids_off + slot] * p.n_out : 0;
+    uint x_off = p.x_off + slot * p.x_stride;
+    uint y_off = p.y_off + slot * p.y_stride;
+    uint units = p.n_in / 64;
+    uint supers = p.n_in / 256;
+
+    float acc[ROWS];
+    for (uint r = 0; r < ROWS; r++) {
+        acc[r] = 0.0;
+    }
+    for (uint u = lane; u < units; u += lpr) {
+        uint sb = u / 4;
+        uint half_ = (u % 4) / 2;
+        uint li = u % 2;
+        uint xb = (x_off + sb * 256 + half_ * 128 + li * 16) / 4;
+        uint k = half_ * 8 + li;
+        for (uint r = 0; r < ROWS; r++) {
+            uint row = base + min(first + r, p.n_out - 1);
+            uint rs = row * supers + sb;
+            uvec4 a = w[p.ql_off + rs * 8 + half_ * 4 + li];
+            uvec4 b = w[p.ql_off + rs * 8 + half_ * 4 + 2 + li];
+            uvec4 h = w[p.qh_off + rs * 4 + half_ * 2 + li];
+            uvec4 s = w[p.sc_off + rs];
+            float t = scale(s, k) * dot16(xb, a, h, 0, 0) + scale(s, k + 2) * dot16(xb + 8, b, h, 0, 2)
+                    + scale(s, k + 4) * dot16(xb + 16, a, h, 4, 4) + scale(s, k + 6) * dot16(xb + 24, b, h, 4, 6);
+            acc[r] += half_at(p.d_off + rs) * t;
+        }
+    }
+    for (uint r = 0; r < ROWS; r++) {
+        float total = reduce(acc[r], lpr);
+        uint row = first + r;
+        if (lane == 0 && row < p.n_out) {
+            uint o = y_off + row;
+            y[o] = ACCUM != 0 ? y[o] + total : total;
+        }
+    }
+}

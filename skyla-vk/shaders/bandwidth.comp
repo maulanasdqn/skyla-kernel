@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// Reads n words of 16 bytes in a coalesced pattern, to measure the read
+// bandwidth of storage buffers.
+layout(std430, binding = 0) readonly buffer S { uvec4 src[]; };
+layout(std430, binding = 1) writeonly buffer D { uint dst[]; };
+layout(push_constant) uniform Push { uint n; } p;
+
+void main() {
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uvec4 acc = uvec4(0);
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) {
+        acc ^= src[i];
+    }
+    uint v = acc.x ^ acc.y ^ acc.z ^ acc.w;
+    if (v == 0x12345678u) {
+        dst[0] = v;
+    }
+}

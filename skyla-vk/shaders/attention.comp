@@ -1,0 +1,180 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// Split attention for one token: a workgroup takes HP query heads of one KV
+// head over one split of the keys, and writes the max, the sum and the
+// weighted values of each head for attention_merge. Keys go in tiles of one
+// for each thread: each thread computes the scores of its key, then each
+// thread adds the values of the tile for its own dimensions. This needs no
+// cross-lane sums for the dot products, so it suits any subgroup size.
+layout(constant_id = 0) const uint N_REP = 2;
+layout(constant_id = 1) const uint CHUNK = 64;
+layout(constant_id = 2) const uint K_Q8 = 0;
+layout(constant_id = 3) const uint V_Q8 = 0;
+layout(constant_id = 4) const uint HEAD_DIM = 128;
+layout(constant_id = 5) const uint Q_HEAD = 128;
+
+layout(std430, binding = 0) buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer C { uint ctl[]; };
+layout(std430, binding = 2) readonly buffer KV { uint kv[]; };
+layout(push_constant) uniform Push {
+    uint q_off;
+    uint part_off;
+    uint kc_off;
+    uint vc_off;
+    uint n_kv;
+    uint n_split;
+    float scale;
+    uint q_stride;
+    uint part_stride;
+    uint ks_off;
+    uint vs_off;
+    uint ctx;
+} p;
+
+const uint PART = HEAD_DIM + 2;
+const uint HP = N_REP < 4 ? N_REP : 4;
+const uint NT = 128;
+const uint DPT = (HEAD_DIM + NT - 1) / NT;
+const uint MIN_CHUNK = 8;
+
+// Fixed sizes for the largest case (4 heads of 256): some mobile drivers
+// fail on arrays sized by specialization constants.
+const uint MAX_HP = 4;
+const uint MAX_HEAD = 256;
+const uint MAX_DPT = MAX_HEAD / NT;
+shared float qs[MAX_HP * MAX_HEAD];
+shared float sc[MAX_HP * NT];
+shared float red[MAX_HP * NT];
+
+uint split_chunk(uint chunk, uint n_pos, uint n_split) {
+    return chunk != 0 ? chunk : max(MIN_CHUNK, (n_pos + n_split - 1) / n_split);
+}
+
+float half_at(uint i) {
+    vec2 v = unpackHalf2x16(kv[i >> 1]);
+    return (i & 1u) != 0 ? v.y : v.x;
+}
+
+float byte_at(uint i) {
+    return float(int(kv[i >> 2] << (24 - 8 * (i & 3u))) >> 24);
+}
+
+// Value d of cache row `row`.
+float cache_at(bool q8, uint cache, uint scales, uint row, uint d) {
+    uint at = cache + row * HEAD_DIM + d;
+    if (!q8) {
+        return half_at(at);
+    }
+    return byte_at(at) * half_at(scales + row * (HEAD_DIM / 32) + d / 32);
+}
+
+// Sum (or max) over the NT threads of value v of head j, through `red`.
+float group_reduce(float v, uint j, bool is_max) {
+    float s = is_max ? subgroupMax(v) : subgroupAdd(v);
+    if (subgroupElect()) {
+        red[j * NT + gl_SubgroupID] = s;
+    }
+    barrier();
+    float r = red[j * NT];
+    for (uint i = 1; i < gl_NumSubgroups; i++) {
+        float o = red[j * NT + i];
+        r = is_max ? max(r, o) : r + o;
+    }
+    barrier();
+    return r;
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x / (N_REP / HP);
+    uint h0 = gl_WorkGroupID.x * HP;
+    uint split = gl_WorkGroupID.y;
+    uint tok = gl_WorkGroupID.z;
+    uint n_pos = ctl[1] + tok + 1;
+    uint chunk = split_chunk(CHUNK, n_pos, p.n_split);
+    if (tok >= ctl[2] || split * chunk >= n_pos) {
+        return;
+    }
+    uint t = gl_LocalInvocationID.x;
+    uint q_base = p.q_off + tok * p.q_stride;
+    for (uint i = t; i < HP * HEAD_DIM; i += NT) {
+        uint j = i / HEAD_DIM;
+        qs[i] = a[q_base + (h0 + j) * Q_HEAD + i % HEAD_DIM] * p.scale;
+    }
+
+    float m[MAX_HP];
+    float l[MAX_HP];
+    float acc[MAX_HP * MAX_DPT];
+    for (uint j = 0; j < HP; j++) {
+        m[j] = -1e30;
+        l[j] = 0.0;
+        for (uint e = 0; e < DPT; e++) {
+            acc[j * DPT + e] = 0.0;
+        }
+    }
+    barrier();
+
+    uint start = split * chunk;
+    uint end = min(start + chunk, n_pos);
+    for (uint i0 = start; i0 < end; i0 += NT) {
+        uint i = i0 + t;
+        uint n = min(NT, end - i0);
+        float s[MAX_HP];
+        for (uint j = 0; j < HP; j++) {
+            s[j] = -1e30;
+        }
+        if (i < end) {
+            uint row = kvh * p.ctx + i;
+            for (uint j = 0; j < HP; j++) {
+                s[j] = 0.0;
+            }
+            for (uint d = 0; d < HEAD_DIM; d++) {
+                float k = cache_at(K_Q8 != 0, p.kc_off, p.ks_off, row, d);
+                for (uint j = 0; j < HP; j++) {
+                    s[j] += qs[j * HEAD_DIM + d] * k;
+                }
+            }
+        }
+        for (uint j = 0; j < HP; j++) {
+            float mn = max(m[j], group_reduce(s[j], j, true));
+            float e = i < end ? exp(s[j] - mn) : 0.0;
+            float c = exp(m[j] - mn);
+            l[j] = l[j] * c + group_reduce(e, j, false);
+            for (uint d = 0; d < DPT; d++) {
+                acc[j * DPT + d] *= c;
+            }
+            m[j] = mn;
+            sc[j * NT + t] = e;
+        }
+        barrier();
+        for (uint dd = 0; dd < DPT; dd++) {
+            uint d = t + dd * NT;
+            if (d < HEAD_DIM) {
+                for (uint u = 0; u < n; u++) {
+                    float v = cache_at(V_Q8 != 0, p.vc_off, p.vs_off, kvh * p.ctx + i0 + u, d);
+                    for (uint j = 0; j < HP; j++) {
+                        acc[j * DPT + dd] += sc[j * NT + u] * v;
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    uint part_base = p.part_off + tok * p.part_stride;
+    for (uint j = 0; j < HP; j++) {
+        uint base = part_base + ((h0 + j) * p.n_split + split) * PART;
+        if (t == 0) {
+            a[base] = m[j];
+            a[base + 1] = l[j];
+        }
+        for (uint dd = 0; dd < DPT; dd++) {
+            uint d = t + dd * NT;
+            if (d < HEAD_DIM) {
+                a[base + 2 + d] = acc[j * DPT + dd];
+            }
+        }
+    }
+}

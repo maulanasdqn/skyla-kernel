@@ -174,7 +174,7 @@ pub fn prefill_shape(ctx: &Context, c: &Config) -> Option<(&'static str, u32, u3
     match head_dim {
         _ if !matches!(n_rep, 1 | 2 | 4 | 8) => None,
         128 | 256 if has_tensor_units(ctx) => Some(("attention_tensor", 8192 / head_dim, 512)),
-        128 if n_rep <= 4 => Some(("attention_prefill", 32, 256)),
+        128 if n_rep <= 4 && ctx.has_prefill_attention() => Some(("attention_prefill", 32, 256)),
         _ => None,
     }
 }

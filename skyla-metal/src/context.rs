@@ -52,6 +52,11 @@ impl Context {
             && self.device.supportsFamily(MTLGPUFamily::Metal4)
     }
 
+    /// Whether the batched attention kernel for prompts exists here.
+    pub fn has_prefill_attention(&self) -> bool {
+        true
+    }
+
     pub fn device_name(&self) -> String {
         self.device.name().to_string()
     }

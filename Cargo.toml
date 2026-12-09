@@ -6,6 +6,15 @@ members = [
     "skyla-metal",
     "skyla-ref",
     "skyla-simd",
+    "skyla-vk",
+]
+# skyla-vk needs glslc to build, so only the targets that use it build it.
+default-members = [
+    "skyla-engine",
+    "skyla-gguf",
+    "skyla-metal",
+    "skyla-ref",
+    "skyla-simd",
 ]
 
 [workspace.package]
@@ -16,6 +25,7 @@ repository = "https://github.com/maulanasdqn/skyla-kernel"
 
 [workspace.dependencies]
 anyhow = "1"
+ash = "0.38"
 half = "2"
 libc = "0.2"
 memmap2 = "0.9"
@@ -28,6 +38,7 @@ skyla-gguf = { path = "skyla-gguf" }
 skyla-metal = { path = "skyla-metal" }
 skyla-ref = { path = "skyla-ref" }
 skyla-simd = { path = "skyla-simd" }
+skyla-vk = { path = "skyla-vk" }
 
 [profile.release]
 debug = 1

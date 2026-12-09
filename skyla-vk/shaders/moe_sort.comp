@@ -1,0 +1,51 @@
+#version 450
+layout(local_size_x_id = 100, local_size_y_id = 101, local_size_z_id = 102) in;
+
+// Groups the expert slots of a prompt step by expert: a count and a start for
+// each expert in the table, and the slots in order of expert in the list.
+layout(std430, binding = 0) buffer A { uint a[]; };
+layout(push_constant) uniform Push {
+    uint ids_off;
+    uint table_off;
+    uint list_off;
+    uint n_expert;
+    uint n_used;
+} p;
+
+// BATCH tokens with 8 experts each. The engine checks the limit.
+const uint MAX_SLOTS = 4096;
+
+shared uint count[256];
+shared uint fill[256];
+shared uint start[256];
+shared uint sid[MAX_SLOTS];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint n = min(a[2] * p.n_used, MAX_SLOTS);
+    count[t] = 0;
+    fill[t] = 0;
+    barrier();
+    for (uint i = t; i < n; i += 256) {
+        uint e = a[p.ids_off + i];
+        sid[i] = e;
+        atomicAdd(count[e], 1u);
+    }
+    barrier();
+    if (t == 0) {
+        uint s = 0;
+        for (uint e = 0; e < p.n_expert; e++) {
+            uint c = count[e];
+            start[e] = s;
+            a[p.table_off + 2 * e] = c;
+            a[p.table_off + 2 * e + 1] = s;
+            s += c;
+        }
+    }
+    barrier();
+    for (uint i = t; i < n; i += 256) {
+        uint e = sid[i];
+        uint rank = atomicAdd(fill[e], 1u);
+        a[p.list_off + start[e] + rank] = i;
+    }
+}

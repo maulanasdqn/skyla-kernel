@@ -1,6 +1,6 @@
 [package]
 name = "skyla-engine"
-description = "Skyla inference engine for Apple GPUs: packed weights, a static arena and a replayed Metal command buffer"
+description = "Skyla inference engine: packed weights, a static arena and a replayed command buffer, on Metal or Vulkan"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,5 +8,18 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 skyla-gguf.workspace = true
-skyla-metal.workspace = true
 skyla-ref.workspace = true
+
+[features]
+# Use Vulkan on Apple targets too, for example MoltenVK on a Mac.
+vulkan = ["dep:skyla-vk"]
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+skyla-metal.workspace = true
+skyla-vk = { workspace = true, optional = true }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+skyla-vk.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
