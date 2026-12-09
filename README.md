@@ -1,12 +1,16 @@
 # Skyla Kernel
 
-Skyla Kernel runs large language models (LLMs) on the GPU of Apple devices: Macs with Apple silicon, iPhones, and iPads.
-It uses Metal.
-On a RISC-V CPU with the vector extension, the CPU forward pass uses RVV 1.0 assembly kernels.
+Skyla Kernel runs large language models (LLMs) from GGUF files, written in Rust with no ML framework.
 
-Skyla compiles a specialized kernel for each model shape when the model loads.
+| Target | Path | Kernels |
+|---|---|---|
+| Macs with Apple silicon, iPhones, iPads | GPU engine | Metal, with the Metal 4 tensor units for prompts |
+| RISC-V boards with RVV 1.0 (for example SpacemiT K1) | CPU forward pass | RVV 1.0 assembly, with int8 matrix-vector products |
+
+The GPU engine compiles a specialized kernel for each model shape when the model loads.
 It records each forward pass once and replays it for each token.
 A plain CPU reference checks the output of each GPU kernel.
+The same CPU code runs on RISC-V, where assembly kernels do its vector work.
 
 ## Results
 
@@ -45,6 +49,7 @@ MLX uses 4.5-bit weights for all matrices. This difference is most of the gap at
 - A Mac with Apple silicon, or an iPhone or iPad. We tune and test Skyla on the M5.
 - macOS 26 or iOS 26 or later for the Metal 4 tensor units. Prompt processing uses them.
 - [Rust](https://rustup.rs/), stable.
+- For RISC-V: a 64-bit board with RVV 1.0 and Linux 6.4 or later. See [RISC-V](#risc-v).
 
 Skyla compiles its Metal kernels from source when a model loads. You do not need Xcode on a Mac.
 
@@ -261,9 +266,9 @@ Qwen3-0.6B, Qwen3.5-0.8B, Qwen3-4B, and Qwen3-30B-A3B match the reference on eac
 | Crate | Contents |
 |---|---|
 | `skyla-metal` | The Metal layer: device, buffers, pipelines, recorded command lists, and the kernels in `kernels/` |
-| `skyla-engine` | The weight planner, the activation buffer, the KV cache layouts, and the decode and prompt graphs |
+| `skyla-engine` | The weight planner, the activation buffer, the KV cache layouts, the decode, prompt and verify graphs, and speculative decoding |
 | `skyla-gguf` | The GGUF reader, with dequantization of F32, F16, Q8_0, Q4_K, and Q6_K |
-| `skyla-ref` | The f32 CPU reference and the RoPE tables |
+| `skyla-ref` | The f32 CPU reference and the RoPE tables. It is also the CPU forward pass: a thread pool and a batched prompt pass |
 | `skyla-riscv` | The RVV 1.0 assembly kernels for the CPU path on RISC-V |
 
 The rules for a Metal kernel are in [skyla-metal/kernels/CONVENTIONS.md](skyla-metal/kernels/CONVENTIONS.md).
@@ -273,7 +278,8 @@ The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md
 
 - The GPU engine runs only on Apple GPUs. We removed the Vulkan backend for other GPUs in December 2026.
 - Speculative decoding (`--draft`) is slower than plain decoding on the M5 with the Qwen3 models that we tested. A verify step of 5 tokens costs 1.7 decode steps, and Qwen3-0.6B predicts less than half of the tokens of Qwen3-4B-Instruct-2507. It works only with dense attention models.
-- On RISC-V, only the CPU forward pass runs. It has no KV cache quantization and no batched prompt step.
+- On RISC-V, only the CPU forward pass runs. Its KV cache is f32, and models with linear attention (Qwen3.5) run the prompt one token at a time.
+- We tested the RISC-V kernels only in QEMU. We have no speeds from real RISC-V hardware yet.
 - Prompt processing is slower than MLX: 88 to 96% of its speed.
 - Prompt speed drops at long context. Qwen3-4B processes 1 262 tok/s at 512 tokens and 930 tok/s at 3 584 tokens.
 - A hot or charging MacBook can be up to 30% slower. Compare speeds only from runs that alternate after a cool-down.
