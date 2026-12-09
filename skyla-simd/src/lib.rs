@@ -1,62 +1,85 @@
-//! RISC-V vector kernels for the CPU path.
+//! SIMD kernels for the CPU path.
 //!
-//! The kernels are RVV 1.0 assembly in `asm/`. They need only the V
-//! extension. A matrix-vector product first quantizes the vector to int8
-//! ([`Q8`]), then multiplies each weight row with it in integers, as
-//! llama.cpp does. Rust unpacks the f16 and 6-bit block scales, and the
+//! The kernels are assembly in `asm/`: RVV 1.0 on 64-bit RISC-V (only the
+//! V extension), and AVX2 with FMA on x86-64. A matrix-vector product first
+//! quantizes the vector to int8 ([`Q8`]), then multiplies each weight row
+//! with it in integers, as llama.cpp does. Rust unpacks the f16 and 6-bit block scales, and the
 //! assembly does the vector work. On other CPUs, [`Q8::quantize`] returns
 //! `None` and the f32 functions use plain Rust.
 
-use skyla_gguf::{q4k_scale_min, DType};
+use skyla_gguf::{q4k_scales_mins, DType};
 
+/// The functions of one kernel set. Each backend module exports them under
+/// these names, with the C or System V calling convention of its assembly.
+#[cfg_attr(not(any(target_arch = "riscv64", target_arch = "x86_64")), allow(unused_macros))]
+macro_rules! kernels {
+    ($abi:literal, $prefix:ident) => {
+        extern $abi {
+            #[link_name = concat!(stringify!($prefix), "quantize_q8")]
+            pub fn quantize_q8(x: *const f32, blocks: usize, qs: *mut i8, d: *mut f32, sums: *mut i32);
+            #[link_name = concat!(stringify!($prefix), "dot_q8_0")]
+            pub fn dot_q8_0(row: *const u8, xq: *const i8, scales: *const f32, blocks: usize) -> f32;
+            #[link_name = concat!(stringify!($prefix), "dot_q4k")]
+            pub fn dot_q4k(qs: *const u8, xq: *const i8, scales: *const f32) -> f32;
+            #[link_name = concat!(stringify!($prefix), "dot_q6k")]
+            pub fn dot_q6k(block: *const u8, xq: *const i8, scales: *const f32) -> f32;
+            #[link_name = concat!(stringify!($prefix), "dot_f32")]
+            pub fn dot_f32(a: *const f32, b: *const f32, n: usize) -> f32;
+            #[link_name = concat!(stringify!($prefix), "axpy_f32")]
+            pub fn axpy_f32(y: *mut f32, a: f32, x: *const f32, n: usize);
+            #[link_name = concat!(stringify!($prefix), "dot_q8_0_many")]
+            pub fn dot_q8_0_many(
+                row: *const u8,
+                xq: *const i8,
+                stride: usize,
+                tokens: usize,
+                wd: *const f32,
+                xd: *const f32,
+                blocks: usize,
+                out: *mut f32,
+            );
+            #[link_name = concat!(stringify!($prefix), "dot_q4k_many")]
+            pub fn dot_q4k_many(
+                qs: *const u8,
+                xq: *const i8,
+                stride: usize,
+                tokens: usize,
+                ws: *const f32,
+                xd: *const f32,
+                out: *mut f32,
+            );
+            #[link_name = concat!(stringify!($prefix), "dot_q6k_many")]
+            pub fn dot_q6k_many(
+                block: *const u8,
+                xq: *const i8,
+                stride: usize,
+                tokens: usize,
+                ws: *const f32,
+                xd: *const f32,
+                out: *mut f32,
+            );
+        }
+    };
+}
+
+/// RVV 1.0 on 64-bit RISC-V Linux.
 #[cfg(target_arch = "riscv64")]
-mod rvv {
-    core::arch::global_asm!(include_str!("../asm/quantize_q8.S"));
-    core::arch::global_asm!(include_str!("../asm/dot_q8_0.S"));
-    core::arch::global_asm!(include_str!("../asm/dot_q4k.S"));
-    core::arch::global_asm!(include_str!("../asm/dot_q6k.S"));
-    core::arch::global_asm!(include_str!("../asm/dot_f32.S"));
-    core::arch::global_asm!(include_str!("../asm/axpy_f32.S"));
-    core::arch::global_asm!(include_str!("../asm/dot_q8_0_many.S"));
-    core::arch::global_asm!(include_str!("../asm/dot_q4k_many.S"));
-    core::arch::global_asm!(include_str!("../asm/dot_q6k_many.S"));
+mod arch {
+    core::arch::global_asm!(include_str!("../asm/riscv/quantize_q8.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q8_0.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q4k.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q6k.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_f32.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/axpy_f32.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q8_0_many.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q4k_many.S"));
+    core::arch::global_asm!(include_str!("../asm/riscv/dot_q6k_many.S"));
 
-    extern "C" {
-        pub fn skyla_rv_quantize_q8(x: *const f32, blocks: usize, qs: *mut i8, d: *mut f32, sums: *mut i32);
-        pub fn skyla_rv_dot_q8_0(row: *const u8, xq: *const i8, scales: *const f32, blocks: usize) -> f32;
-        pub fn skyla_rv_dot_q4k(qs: *const u8, xq: *const i8, scales: *const f32) -> f32;
-        pub fn skyla_rv_dot_q6k(block: *const u8, xq: *const i8, scales: *const f32) -> f32;
-        pub fn skyla_rv_dot_f32(a: *const f32, b: *const f32, n: usize) -> f32;
-        pub fn skyla_rv_axpy_f32(y: *mut f32, a: f32, x: *const f32, n: usize);
-        pub fn skyla_rv_dot_q8_0_many(
-            row: *const u8,
-            xq: *const i8,
-            stride: usize,
-            tokens: usize,
-            wd: *const f32,
-            xd: *const f32,
-            blocks: usize,
-            out: *mut f32,
-        );
-        pub fn skyla_rv_dot_q4k_many(
-            qs: *const u8,
-            xq: *const i8,
-            stride: usize,
-            tokens: usize,
-            ws: *const f32,
-            xd: *const f32,
-            out: *mut f32,
-        );
-        pub fn skyla_rv_dot_q6k_many(
-            block: *const u8,
-            xq: *const i8,
-            stride: usize,
-            tokens: usize,
-            ws: *const f32,
-            xd: *const f32,
-            out: *mut f32,
-        );
-    }
+    kernels!("C", skyla_rv_);
+
+    pub const NAME: &str = "RISC-V vector kernels";
+    /// Scratch values for each vector in the many-token kernels: out[t] only.
+    pub const OUT_LANES: usize = 1;
 
     /// The extension bits of the Linux `riscv_hwprobe` system call (6.4 and later).
     const SYS_RISCV_HWPROBE: usize = 258;
@@ -85,40 +108,69 @@ mod rvv {
     }
 }
 
-/// The kernels on other CPUs. [`available`] is false there, so nothing
-/// calls them.
-#[cfg(not(target_arch = "riscv64"))]
-mod rvv {
+/// AVX2 and FMA on x86-64. The assembly uses the System V calling
+/// convention on every OS, so it needs no Windows variant.
+#[cfg(target_arch = "x86_64")]
+mod arch {
+    core::arch::global_asm!(include_str!("../asm/x86/quantize_q8.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q8_0.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q4k.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q6k.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_f32.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/axpy_f32.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q8_0_many.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q4k_many.S"));
+    core::arch::global_asm!(include_str!("../asm/x86/dot_q6k_many.S"));
+
+    kernels!("sysv64", skyla_x86_);
+
+    pub const NAME: &str = "AVX2 kernels";
+    /// Scratch values for each vector in the many-token kernels: an 8-lane
+    /// accumulator, whose sum the kernel leaves in the first lane.
+    pub const OUT_LANES: usize = 8;
+
+    pub fn probe() -> bool {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+}
+
+/// Other CPUs have no kernels. [`available`] is false there, so nothing
+/// calls these.
+#[cfg(not(any(target_arch = "riscv64", target_arch = "x86_64")))]
+#[allow(clippy::too_many_arguments)]
+mod arch {
+    pub const NAME: &str = "";
+    pub const OUT_LANES: usize = 1;
+
     pub fn probe() -> bool {
         false
     }
 
-    pub unsafe fn skyla_rv_quantize_q8(_: *const f32, _: usize, _: *mut i8, _: *mut f32, _: *mut i32) {
+    pub unsafe fn quantize_q8(_: *const f32, _: usize, _: *mut i8, _: *mut f32, _: *mut i32) {
         unreachable!()
     }
 
-    pub unsafe fn skyla_rv_dot_q8_0(_: *const u8, _: *const i8, _: *const f32, _: usize) -> f32 {
+    pub unsafe fn dot_q8_0(_: *const u8, _: *const i8, _: *const f32, _: usize) -> f32 {
         unreachable!()
     }
 
-    pub unsafe fn skyla_rv_dot_q4k(_: *const u8, _: *const i8, _: *const f32) -> f32 {
+    pub unsafe fn dot_q4k(_: *const u8, _: *const i8, _: *const f32) -> f32 {
         unreachable!()
     }
 
-    pub unsafe fn skyla_rv_dot_q6k(_: *const u8, _: *const i8, _: *const f32) -> f32 {
+    pub unsafe fn dot_q6k(_: *const u8, _: *const i8, _: *const f32) -> f32 {
         unreachable!()
     }
 
-    pub unsafe fn skyla_rv_dot_f32(_: *const f32, _: *const f32, _: usize) -> f32 {
+    pub unsafe fn dot_f32(_: *const f32, _: *const f32, _: usize) -> f32 {
         unreachable!()
     }
 
-    pub unsafe fn skyla_rv_axpy_f32(_: *mut f32, _: f32, _: *const f32, _: usize) {
+    pub unsafe fn axpy_f32(_: *mut f32, _: f32, _: *const f32, _: usize) {
         unreachable!()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn skyla_rv_dot_q8_0_many(
+    pub unsafe fn dot_q8_0_many(
         _: *const u8,
         _: *const i8,
         _: usize,
@@ -131,7 +183,7 @@ mod rvv {
         unreachable!()
     }
 
-    pub unsafe fn skyla_rv_dot_q4k_many(
+    pub unsafe fn dot_q4k_many(
         _: *const u8,
         _: *const i8,
         _: usize,
@@ -143,7 +195,7 @@ mod rvv {
         unreachable!()
     }
 
-    pub unsafe fn skyla_rv_dot_q6k_many(
+    pub unsafe fn dot_q6k_many(
         _: *const u8,
         _: *const i8,
         _: usize,
@@ -156,10 +208,19 @@ mod rvv {
     }
 }
 
+/// Set this variable to turn the kernels off and run the portable code, for
+/// example to measure what the kernels gain.
+pub const NO_SIMD_ENV: &str = "SKYLA_NO_SIMD";
+
 /// Whether this CPU can run the kernels.
 pub fn available() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(rvv::probe)
+    *V.get_or_init(|| std::env::var_os(NO_SIMD_ENV).is_none() && arch::probe())
+}
+
+/// The name of the kernel set that this CPU runs, if any.
+pub fn kernels() -> Option<&'static str> {
+    available().then_some(arch::NAME)
 }
 
 /// The dot product of two f32 vectors of the same length.
@@ -169,7 +230,7 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         return a.iter().zip(b).map(|(a, b)| a * b).sum();
     }
     // SAFETY: the CPU has V and both slices have a.len() values.
-    unsafe { rvv::skyla_rv_dot_f32(a.as_ptr(), b.as_ptr(), a.len()) }
+    unsafe { arch::dot_f32(a.as_ptr(), b.as_ptr(), a.len()) }
 }
 
 /// y += a * x for f32 vectors of the same length.
@@ -180,7 +241,7 @@ pub fn axpy(y: &mut [f32], a: f32, x: &[f32]) {
         return;
     }
     // SAFETY: the CPU has V and both slices have y.len() values.
-    unsafe { rvv::skyla_rv_axpy_f32(y.as_mut_ptr(), a, x.as_ptr(), y.len()) }
+    unsafe { arch::axpy_f32(y.as_mut_ptr(), a, x.as_ptr(), y.len()) }
 }
 
 /// Values in one block of a [`Q8`] vector.
@@ -209,7 +270,7 @@ impl Q8 {
         };
         // SAFETY: the CPU has V; x has 32 values for each block, and each output holds `blocks` blocks.
         unsafe {
-            rvv::skyla_rv_quantize_q8(
+            arch::quantize_q8(
                 x.as_ptr(),
                 blocks,
                 q.qs.as_mut_ptr(),
@@ -266,7 +327,7 @@ impl Q8 {
                 *s = f16(b) * xd;
             }
             // SAFETY: the CPU has V; xq has 32 values and `scales` one value for each block.
-            sum += unsafe { rvv::skyla_rv_dot_q8_0(r.as_ptr(), xq.as_ptr(), scales.as_ptr(), blocks.len()) };
+            sum += unsafe { arch::dot_q8_0(r.as_ptr(), xq.as_ptr(), scales.as_ptr(), blocks.len()) };
         }
         sum
     }
@@ -275,17 +336,17 @@ impl Q8 {
     /// products; the block minimums need only the block sums.
     fn dot_q4k(&self, i: usize, b: &[u8; 144]) -> f32 {
         let (d, dmin) = (f16(&b[0..]), f16(&b[2..]));
-        let mut scales = [0.0f32; 8];
+        let (sc, mn) = q4k_scales_mins(b[4..16].try_into().expect("12 scale bytes"));
+        let xd = &self.d[8 * i..8 * i + 8];
+        let sums = &self.sums[8 * i..8 * i + 8];
+        let scales: [f32; 8] = std::array::from_fn(|j| d * sc[j] as f32 * xd[j]);
         let mut mins = 0.0f32;
-        for (j, s) in scales.iter_mut().enumerate() {
-            let (sc, m) = q4k_scale_min(j, &b[4..16]);
-            let xd = self.d[8 * i + j];
-            *s = d * sc as f32 * xd;
-            mins += dmin * m as f32 * xd * self.sums[8 * i + j] as f32;
+        for j in 0..8 {
+            mins += dmin * mn[j] as f32 * xd[j] * sums[j] as f32;
         }
         let xq = &self.qs[256 * i..];
         // SAFETY: the CPU has V; the block has 128 bytes of qs at 16 and xq has 256 values from here.
-        unsafe { rvv::skyla_rv_dot_q4k(b[16..].as_ptr(), xq.as_ptr(), scales.as_ptr()) - mins }
+        unsafe { arch::dot_q4k(b[16..].as_ptr(), xq.as_ptr(), scales.as_ptr()) - mins }
     }
 
     /// Super-block `i` of a Q6_K row. Scale s covers the values 16 s to
@@ -295,7 +356,7 @@ impl Q8 {
         let scales: [f32; 16] = std::array::from_fn(|s| d * (b[192 + s] as i8) as f32 * self.d[8 * i + s / 2]);
         let xq = &self.qs[256 * i..];
         // SAFETY: the CPU has V; the block has 210 bytes and xq has 256 values from here.
-        unsafe { rvv::skyla_rv_dot_q6k(b.as_ptr(), xq.as_ptr(), scales.as_ptr()) }
+        unsafe { arch::dot_q6k(b.as_ptr(), xq.as_ptr(), scales.as_ptr()) }
     }
 }
 
@@ -334,7 +395,7 @@ impl Q8Rows {
         assert_eq!(row.len() % bytes, 0);
         assert_eq!(row.len() / bytes * block, self.n);
         assert_eq!(out.len(), self.rows());
-        let mut tmp = vec![0.0f32; out.len()];
+        let mut tmp = vec![0.0f32; out.len() * arch::OUT_LANES];
         out.fill(0.0);
         match dtype {
             DType::Q8_0 => self.dot_q8_0(row, &mut tmp, out),
@@ -363,9 +424,9 @@ impl Q8Rows {
             tmp.fill(0.0);
             let first = c * Q8_0_CHUNK;
             // SAFETY: the CPU has V; each of the rows() vectors has n values from
-            // block `first` on, and tmp has one value for each vector.
+            // block `first` on, and tmp has OUT_LANES values for each vector.
             unsafe {
-                rvv::skyla_rv_dot_q8_0_many(
+                arch::dot_q8_0_many(
                     r.as_ptr(),
                     self.q.qs[first * BLOCK..].as_ptr(),
                     self.n,
@@ -376,24 +437,22 @@ impl Q8Rows {
                     tmp.as_mut_ptr(),
                 )
             };
-            out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t);
+            out.iter_mut()
+                .zip(tmp.iter().step_by(arch::OUT_LANES))
+                .for_each(|(o, t)| *o += t);
         }
     }
 
     fn dot_q4k(&self, i: usize, b: &[u8; 144], tmp: &mut [f32], out: &mut [f32]) {
         let (d, dmin) = (f16(&b[0..]), f16(&b[2..]));
-        let mut ws = [0.0f32; 8];
-        let mut wm = [0.0f32; 8];
-        for (j, (w, m)) in ws.iter_mut().zip(wm.iter_mut()).enumerate() {
-            let (sc, mn) = q4k_scale_min(j, &b[4..16]);
-            *w = d * sc as f32;
-            *m = dmin * mn as f32;
-        }
+        let (sc, mn) = q4k_scales_mins(b[4..16].try_into().expect("12 scale bytes"));
+        let ws: [f32; 8] = std::array::from_fn(|j| d * sc[j] as f32);
+        let wm: [f32; 8] = std::array::from_fn(|j| dmin * mn[j] as f32);
         tmp.fill(0.0);
         // SAFETY: the CPU has V; the block has 128 bytes of qs at 16, each vector
-        // has 256 values from super-block i on, and tmp has one value for each.
+        // has 256 values from super-block i on, and tmp has OUT_LANES values for each.
         unsafe {
-            rvv::skyla_rv_dot_q4k_many(
+            arch::dot_q4k_many(
                 b[16..].as_ptr(),
                 self.q.qs[256 * i..].as_ptr(),
                 self.n,
@@ -404,7 +463,7 @@ impl Q8Rows {
             )
         };
         let blocks = self.n / BLOCK;
-        for (t, (o, v)) in out.iter_mut().zip(tmp.iter()).enumerate() {
+        for (t, (o, v)) in out.iter_mut().zip(tmp.iter().step_by(arch::OUT_LANES)).enumerate() {
             let mut mins = 0.0f32;
             for (j, m) in wm.iter().enumerate() {
                 let k = t * blocks + 8 * i + j;
@@ -419,9 +478,9 @@ impl Q8Rows {
         let ws: [f32; 16] = std::array::from_fn(|s| d * (b[192 + s] as i8) as f32);
         tmp.fill(0.0);
         // SAFETY: the CPU has V; the block has 210 bytes, each vector has 256
-        // values from super-block i on, and tmp has one value for each.
+        // values from super-block i on, and tmp has OUT_LANES values for each.
         unsafe {
-            rvv::skyla_rv_dot_q6k_many(
+            arch::dot_q6k_many(
                 b.as_ptr(),
                 self.q.qs[256 * i..].as_ptr(),
                 self.n,
@@ -431,7 +490,9 @@ impl Q8Rows {
                 tmp.as_mut_ptr(),
             )
         };
-        out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t);
+        out.iter_mut()
+            .zip(tmp.iter().step_by(arch::OUT_LANES))
+            .for_each(|(o, t)| *o += t);
     }
 }
 
@@ -469,7 +530,7 @@ mod tests {
 
     fn skip() -> bool {
         if !available() {
-            eprintln!("skipped: this CPU has no RVV 1.0");
+            eprintln!("skipped: this CPU has no kernels");
         }
         !available()
     }

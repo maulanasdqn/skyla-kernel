@@ -6,11 +6,12 @@ Skyla Kernel runs large language models (LLMs) from GGUF files, written in Rust 
 |---|---|---|
 | Macs with Apple silicon, iPhones, iPads | GPU engine | Metal, with the Metal 4 tensor units for prompts |
 | RISC-V boards with RVV 1.0 (for example SpacemiT K1) | CPU forward pass | RVV 1.0 assembly, with int8 matrix-vector products |
+| x86-64 CPUs with AVX2 and FMA | CPU forward pass | AVX2 assembly, with int8 matrix-vector products |
 
 The GPU engine compiles a specialized kernel for each model shape when the model loads.
 It records each forward pass once and replays it for each token.
 A plain CPU reference checks the output of each GPU kernel.
-The same CPU code runs on RISC-V, where assembly kernels do its vector work.
+The same CPU code runs on RISC-V and x86-64, where assembly kernels do its vector work.
 
 ## Results
 
@@ -103,8 +104,8 @@ We measured these speeds before the change to the prompt matmul tile. The iOS ap
 
 ## RISC-V
 
-The `skyla-riscv` crate holds RVV 1.0 assembly kernels in `skyla-riscv/asm/`.
-On RISC-V, the CPU forward pass in `skyla-ref` uses them.
+The `skyla-simd` crate holds the RVV 1.0 assembly kernels in `skyla-simd/asm/riscv/`.
+On RISC-V, the CPU forward pass in `skyla-ref` uses them. The x86-64 kernels have the same names (see [x86-64](#x86-64)).
 
 | Kernel | Use |
 |---|---|
@@ -162,11 +163,43 @@ cargo build --release --target riscv64gc-unknown-linux-musl -p skyla-ref --examp
 To test without a board, run the binaries in QEMU user mode on Linux:
 
 ```sh
-cargo test --release --target riscv64gc-unknown-linux-musl -p skyla-riscv --no-run
-qemu-riscv64 -cpu rv64,v=true,vlen=256 target/riscv64gc-unknown-linux-musl/release/deps/skyla_riscv-<hash>
+cargo test --release --target riscv64gc-unknown-linux-musl -p skyla-simd --no-run
+qemu-riscv64 -cpu rv64,v=true,vlen=256 target/riscv64gc-unknown-linux-musl/release/deps/skyla_simd-<hash>
 ```
 
 The kernel tests compare each kernel with plain Rust on the same int8 vector. They pass in QEMU 8.2 with vector lengths of 128, 256, and 1 024 bits.
+
+## x86-64
+
+The `skyla-simd` crate also holds AVX2 assembly kernels in `skyla-simd/asm/x86/`, with the same names and jobs as the RISC-V kernels.
+The CPU forward pass uses them on an x86-64 CPU with AVX2 and FMA.
+
+| Item | Value |
+|---|---|
+| Target | `x86_64-unknown-linux-musl` (tested) |
+| Detection | `is_x86_feature_detected!` for AVX2 and FMA |
+| Calling convention | System V on all systems (`extern "sysv64"`), so Windows needs no other assembly |
+| Without AVX2 | The CPU forward pass uses its portable Rust code |
+
+Each block adds its int32 sums to an 8-lane float accumulator, and one horizontal sum ends the row or the super-block, as in llama.cpp.
+`vpmaddubsw` multiplies unsigned by signed bytes, so an int8 × int8 product uses `vpabsb` and `vpsignb` first.
+
+Build a static binary in skyla-platform. `x86-64-v3` lets the compiler use AVX2, FMA and F16C in the Rust code too:
+
+```sh
+export RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C link-self-contained=yes -C target-cpu=x86-64-v3"
+cargo build --release --target x86_64-unknown-linux-musl -p skyla-cpu
+./skyla-cpu bench path/to/model.gguf
+```
+
+`SKYLA_NO_SIMD=1` turns the kernels off, to compare them with the portable code.
+Speeds on an AMD Ryzen Z2 Go (8 threads, AVX2, LPDDR5X), with a 128-token prompt and 64 generated tokens, in tok/s:
+
+| Model | Prompt, AVX2 | Prompt, portable | Generation, AVX2 | Generation, portable |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B Q8_0 | 97.2 | 20.3 | 22.8 | 7.7 |
+| Qwen3-0.6B Q4_K_M | 85.7 | 19.9 | 24.3 | 7.3 |
+| Qwen3-4B-Instruct-2507 Q4_K_M | 14.7 | 2.5 | 5.74 | 1.05 |
 
 ## Quick start
 
@@ -269,7 +302,7 @@ Qwen3-0.6B, Qwen3.5-0.8B, Qwen3-4B, and Qwen3-30B-A3B match the reference on eac
 | `skyla-engine` | The weight planner, the activation buffer, the KV cache layouts, the decode, prompt and verify graphs, and speculative decoding |
 | `skyla-gguf` | The GGUF reader, with dequantization of F32, F16, Q8_0, Q4_K, and Q6_K |
 | `skyla-ref` | The f32 CPU reference and the RoPE tables. It is also the CPU forward pass: a thread pool and a batched prompt pass |
-| `skyla-riscv` | The RVV 1.0 assembly kernels for the CPU path on RISC-V |
+| `skyla-simd` | The assembly kernels of the CPU path: RVV 1.0 on RISC-V, AVX2 on x86-64 |
 
 The rules for a Metal kernel are in [skyla-metal/kernels/CONVENTIONS.md](skyla-metal/kernels/CONVENTIONS.md).
 The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md).
@@ -280,6 +313,8 @@ The measurements and the design history are in [docs/roadmap.md](docs/roadmap.md
 - Speculative decoding (`--draft`) is slower than plain decoding on the M5 with the Qwen3 models that we tested. A verify step of 5 tokens costs 1.7 decode steps, and Qwen3-0.6B predicts less than half of the tokens of Qwen3-4B-Instruct-2507. It works only with dense attention models.
 - On RISC-V, only the CPU forward pass runs. Its KV cache is f32, and models with linear attention (Qwen3.5) run the prompt one token at a time.
 - We tested the RISC-V kernels only in QEMU. We have no speeds from real RISC-V hardware yet.
+- On x86-64, Rust unpacks the block scales for each 256-value super-block before each kernel call. On the 4B model, this is about a third of the generation time. Kernels for a full row that unpack the scales themselves can remove it.
+- The x86-64 kernels need AVX2. AVX-512 and AVX-VNNI are not used.
 - Prompt processing is slower than MLX: 88 to 96% of its speed.
 - Prompt speed drops at long context. Qwen3-4B processes 1 262 tok/s at 512 tokens and 930 tok/s at 3 584 tokens.
 - A hot or charging MacBook can be up to 30% slower. Compare speeds only from runs that alternate after a cool-down.

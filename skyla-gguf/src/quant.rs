@@ -37,6 +37,25 @@ pub fn dequantize(dtype: DType, src: &[u8], out: &mut [f32]) -> Result<()> {
     Ok(())
 }
 
+/// The eight 6-bit scales and mins of a Q4_K block from its 12 packed bytes,
+/// with 32-bit masks and no branches. The values are those of q4k_scale_min.
+pub fn q4k_scales_mins(s: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
+    const LOW6: u32 = 0x3f3f_3f3f;
+    const LOW4: u32 = 0x0f0f_0f0f;
+    const LOW2: u32 = 0x0303_0303;
+    let w = |i: usize| u32::from_le_bytes([s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]]);
+    let (w0, w1, w2) = (w(0), w(1), w(2));
+    let scales_hi = (w2 & LOW4) | (((w0 >> 6) & LOW2) << 4);
+    let mins_hi = ((w2 >> 4) & LOW4) | (((w1 >> 6) & LOW2) << 4);
+    let mut scales = [0u8; 8];
+    let mut mins = [0u8; 8];
+    scales[..4].copy_from_slice(&(w0 & LOW6).to_le_bytes());
+    scales[4..].copy_from_slice(&scales_hi.to_le_bytes());
+    mins[..4].copy_from_slice(&(w1 & LOW6).to_le_bytes());
+    mins[4..].copy_from_slice(&mins_hi.to_le_bytes());
+    (scales, mins)
+}
+
 /// The 6-bit scale and min of sub-block `j` from the 12 packed bytes of a Q4_K block.
 pub fn q4k_scale_min(j: usize, s: &[u8]) -> (u8, u8) {
     if j < 4 {
@@ -97,6 +116,26 @@ pub fn quantize_q8_0(src: &[f32], out: &mut [u8]) {
         b[..2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
         for (q, v) in b[2..].iter_mut().zip(x) {
             *q = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q4k_scales_mins_match() {
+        let mut s = [0u8; 12];
+        for seed in 0u32..4096 {
+            for (i, b) in s.iter_mut().enumerate() {
+                *b = (seed.wrapping_mul(2_654_435_761).rotate_left(i as u32 * 5) >> 8) as u8
+                    ^ (i as u8).wrapping_mul(37);
+            }
+            let (scales, mins) = q4k_scales_mins(&s);
+            for j in 0..8 {
+                assert_eq!((scales[j], mins[j]), q4k_scale_min(j, &s), "seed {seed}, j {j}");
+            }
         }
     }
 }

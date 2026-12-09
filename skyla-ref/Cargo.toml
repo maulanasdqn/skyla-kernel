@@ -9,4 +9,4 @@ license.workspace = true
 anyhow.workspace = true
 rayon.workspace = true
 skyla-gguf.workspace = true
-skyla-riscv.workspace = true
+skyla-simd.workspace = true

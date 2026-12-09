@@ -207,7 +207,7 @@ impl<'a> Model<'a> {
                 .collect();
             softmax(&mut scores);
             for (p, &w) in scores.iter().enumerate() {
-                skyla_riscv::axpy(oh, w, &values[p * kv_dim + base..][..hd]);
+                skyla_simd::axpy(oh, w, &values[p * kv_dim + base..][..hd]);
             }
             if c.attn_gate {
                 let gate = &qg[t * q_row + h * q_width + hd..][..hd];

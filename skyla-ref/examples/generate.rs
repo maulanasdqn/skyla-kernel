@@ -25,7 +25,7 @@ fn main() -> Result<()> {
 
     let g = Gguf::open(path)?;
     let mut model = Model::load(&g)?;
-    println!("RISC-V vector kernels: {}", skyla_riscv::available());
+    println!("SIMD kernels: {}", skyla_simd::kernels().unwrap_or("none"));
 
     let start = Instant::now();
     let mut logits = Vec::new();

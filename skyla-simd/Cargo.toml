@@ -1,6 +1,6 @@
 [package]
-name = "skyla-riscv"
-description = "RISC-V vector (RVV 1.0) assembly kernels for the Skyla CPU path"
+name = "skyla-simd"
+description = "SIMD assembly kernels for the Skyla CPU path: RVV 1.0 on RISC-V, AVX2 on x86-64"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

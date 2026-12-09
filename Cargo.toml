@@ -5,7 +5,7 @@ members = [
     "skyla-gguf",
     "skyla-metal",
     "skyla-ref",
-    "skyla-riscv",
+    "skyla-simd",
 ]
 
 [workspace.package]
@@ -27,7 +27,7 @@ skyla-engine = { path = "skyla-engine" }
 skyla-gguf = { path = "skyla-gguf" }
 skyla-metal = { path = "skyla-metal" }
 skyla-ref = { path = "skyla-ref" }
-skyla-riscv = { path = "skyla-riscv" }
+skyla-simd = { path = "skyla-simd" }
 
 [profile.release]
 debug = 1

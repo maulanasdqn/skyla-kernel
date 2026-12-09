@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
 use rayon::prelude::*;
 use skyla_gguf::{dequantize, DType, Gguf};
-use skyla_riscv::{Q8Rows, Q8};
+use skyla_simd::{Q8Rows, Q8};
 
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
@@ -46,7 +46,7 @@ impl<'a> Matrix<'a> {
     }
 
     /// Row `r` times `x`. On a RISC-V CPU with the vector extension, `q8` is
-    /// `x` in int8 and the `skyla-riscv` kernels multiply in integers. Other
+    /// `x` in int8 and the `skyla-simd` kernels multiply in integers. Other
     /// CPUs dequantize the row into `scratch`.
     fn dot(&self, r: usize, x: &[f32], q8: Option<&Q8>, scratch: &mut [f32]) -> f32 {
         if let Some(v) = q8.and_then(|q| q.dot(self.dtype, self.bytes(r))) {

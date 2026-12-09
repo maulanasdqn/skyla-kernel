@@ -230,11 +230,11 @@ dependencies = [
  "anyhow",
  "rayon",
  "skyla-gguf",
- "skyla-riscv",
+ "skyla-simd",
 ]
 
 [[package]]
-name = "skyla-riscv"
+name = "skyla-simd"
 version = "0.1.0"
 dependencies = [
  "half",
