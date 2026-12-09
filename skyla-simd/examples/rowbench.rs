@@ -9,7 +9,7 @@ fn main() {
     let row_bytes = n_in / 32 * 34;
     let mut w = vec![0u8; row_bytes * rows];
     for (i, b) in w.iter_mut().enumerate() {
-        *b = (i * 2_654_435_761 >> 13) as u8;
+        *b = ((i * 2_654_435_761) >> 13) as u8;
     }
     for r in w.chunks_mut(34) {
         r[..2].copy_from_slice(&0x2000u16.to_le_bytes());
