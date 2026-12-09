@@ -1,7 +1,7 @@
 use anyhow::{ensure, Result};
 use rayon::prelude::*;
 use skyla_gguf::{dequantize, DType, Gguf};
-use skyla_riscv::Q8;
+use skyla_riscv::{Q8Rows, Q8};
 
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
@@ -78,19 +78,13 @@ impl<'a> Matrix<'a> {
             return self.matvec(xs, ys);
         }
         let int = matches!(self.dtype, DType::Q8_0 | DType::Q4K | DType::Q6K);
-        let q8: Option<Vec<Q8>> = xs
-            .chunks(self.n_in)
-            .map(Q8::quantize)
-            .collect::<Option<_>>()
-            .filter(|_| int);
+        let q8 = Q8Rows::quantize(xs, self.n_in).filter(|_| int);
         let mut by_row = vec![0.0f32; t * self.n_out];
         by_row.par_chunks_mut(t).enumerate().with_min_len(4).for_each_init(
             || vec![0.0f32; self.n_in],
             |w, (r, out)| match &q8 {
                 Some(q8) => {
-                    for (o, q) in out.iter_mut().zip(q8) {
-                        *o = q.dot(self.dtype, self.bytes(r)).expect("dtype has a kernel");
-                    }
+                    q8.dot(self.dtype, self.bytes(r), out);
                 }
                 None => {
                     self.row(r, w);

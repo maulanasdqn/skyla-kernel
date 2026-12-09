@@ -105,6 +105,7 @@ On RISC-V, the CPU forward pass in `skyla-ref` uses them.
 |---|---|
 | `quantize_q8` | Quantizes the input vector of a matrix-vector product to int8, in blocks of 32 values |
 | `dot_q8_0`, `dot_q4k`, `dot_q6k` | Multiply one weight row with the int8 vector. Integer multiplies widen to 16 bits and sum to 32 bits, then one float multiply-add applies the block scales. |
+| `dot_q8_0_many`, `dot_q4k_many`, `dot_q6k_many` | Multiply one weight row with all the tokens of a prompt chunk. Each block of the row is decoded once and stays in vector registers. The results are the same as the single-token kernels. |
 | `dot_f32` | The attention scores |
 | `axpy_f32` | The sum of the attention values |
 

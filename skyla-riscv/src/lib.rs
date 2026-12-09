@@ -17,6 +17,9 @@ mod rvv {
     core::arch::global_asm!(include_str!("../asm/dot_q6k.S"));
     core::arch::global_asm!(include_str!("../asm/dot_f32.S"));
     core::arch::global_asm!(include_str!("../asm/axpy_f32.S"));
+    core::arch::global_asm!(include_str!("../asm/dot_q8_0_many.S"));
+    core::arch::global_asm!(include_str!("../asm/dot_q4k_many.S"));
+    core::arch::global_asm!(include_str!("../asm/dot_q6k_many.S"));
 
     extern "C" {
         pub fn skyla_rv_quantize_q8(x: *const f32, blocks: usize, qs: *mut i8, d: *mut f32, sums: *mut i32);
@@ -25,6 +28,34 @@ mod rvv {
         pub fn skyla_rv_dot_q6k(block: *const u8, xq: *const i8, scales: *const f32) -> f32;
         pub fn skyla_rv_dot_f32(a: *const f32, b: *const f32, n: usize) -> f32;
         pub fn skyla_rv_axpy_f32(y: *mut f32, a: f32, x: *const f32, n: usize);
+        pub fn skyla_rv_dot_q8_0_many(
+            row: *const u8,
+            xq: *const i8,
+            stride: usize,
+            tokens: usize,
+            wd: *const f32,
+            xd: *const f32,
+            blocks: usize,
+            out: *mut f32,
+        );
+        pub fn skyla_rv_dot_q4k_many(
+            qs: *const u8,
+            xq: *const i8,
+            stride: usize,
+            tokens: usize,
+            ws: *const f32,
+            xd: *const f32,
+            out: *mut f32,
+        );
+        pub fn skyla_rv_dot_q6k_many(
+            block: *const u8,
+            xq: *const i8,
+            stride: usize,
+            tokens: usize,
+            ws: *const f32,
+            xd: *const f32,
+            out: *mut f32,
+        );
     }
 
     /// The extension bits of the Linux `riscv_hwprobe` system call (6.4 and later).
@@ -83,6 +114,44 @@ mod rvv {
     }
 
     pub unsafe fn skyla_rv_axpy_f32(_: *mut f32, _: f32, _: *const f32, _: usize) {
+        unreachable!()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn skyla_rv_dot_q8_0_many(
+        _: *const u8,
+        _: *const i8,
+        _: usize,
+        _: usize,
+        _: *const f32,
+        _: *const f32,
+        _: usize,
+        _: *mut f32,
+    ) {
+        unreachable!()
+    }
+
+    pub unsafe fn skyla_rv_dot_q4k_many(
+        _: *const u8,
+        _: *const i8,
+        _: usize,
+        _: usize,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+    ) {
+        unreachable!()
+    }
+
+    pub unsafe fn skyla_rv_dot_q6k_many(
+        _: *const u8,
+        _: *const i8,
+        _: usize,
+        _: usize,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+    ) {
         unreachable!()
     }
 }
@@ -230,6 +299,142 @@ impl Q8 {
     }
 }
 
+/// Several vectors of the same length, quantized as [`Q8`] and stored one
+/// after the other. The many-token kernels multiply a weight row with all of
+/// them: they decode each block of the row once.
+pub struct Q8Rows {
+    q: Q8,
+    n: usize,
+}
+
+impl Q8Rows {
+    /// Quantizes the rows of `xs`, with `n` values in each, or returns `None`
+    /// when this CPU has no kernels or n is not a multiple of 32.
+    pub fn quantize(xs: &[f32], n: usize) -> Option<Self> {
+        if !n.is_multiple_of(BLOCK) || !xs.len().is_multiple_of(n) {
+            return None;
+        }
+        Some(Self {
+            q: Q8::quantize(xs)?,
+            n,
+        })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.q.len() / self.n
+    }
+
+    /// out[t] = the dot product of one quantized row with vector t. The
+    /// values are the same as [`Q8::dot`] on each vector. Returns false for a
+    /// format with no kernel.
+    pub fn dot(&self, dtype: DType, row: &[u8], out: &mut [f32]) -> bool {
+        let Ok((block, bytes)) = dtype.block() else {
+            return false;
+        };
+        assert_eq!(row.len() % bytes, 0);
+        assert_eq!(row.len() / bytes * block, self.n);
+        assert_eq!(out.len(), self.rows());
+        let mut tmp = vec![0.0f32; out.len()];
+        out.fill(0.0);
+        match dtype {
+            DType::Q8_0 => self.dot_q8_0(row, &mut tmp, out),
+            DType::Q4K => {
+                for (i, b) in row.as_chunks().0.iter().enumerate() {
+                    self.dot_q4k(i, b, &mut tmp, out);
+                }
+            }
+            DType::Q6K => {
+                for (i, b) in row.as_chunks().0.iter().enumerate() {
+                    self.dot_q6k(i, b, &mut tmp, out);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn dot_q8_0(&self, row: &[u8], tmp: &mut [f32], out: &mut [f32]) {
+        for (c, r) in row.chunks(34 * Q8_0_CHUNK).enumerate() {
+            let mut wd = [0.0f32; Q8_0_CHUNK];
+            let blocks = r.as_chunks::<34>().0;
+            for (w, b) in wd.iter_mut().zip(blocks) {
+                *w = f16(b);
+            }
+            tmp.fill(0.0);
+            let first = c * Q8_0_CHUNK;
+            // SAFETY: the CPU has V; each of the rows() vectors has n values from
+            // block `first` on, and tmp has one value for each vector.
+            unsafe {
+                rvv::skyla_rv_dot_q8_0_many(
+                    r.as_ptr(),
+                    self.q.qs[first * BLOCK..].as_ptr(),
+                    self.n,
+                    out.len(),
+                    wd.as_ptr(),
+                    self.q.d[first..].as_ptr(),
+                    blocks.len(),
+                    tmp.as_mut_ptr(),
+                )
+            };
+            out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t);
+        }
+    }
+
+    fn dot_q4k(&self, i: usize, b: &[u8; 144], tmp: &mut [f32], out: &mut [f32]) {
+        let (d, dmin) = (f16(&b[0..]), f16(&b[2..]));
+        let mut ws = [0.0f32; 8];
+        let mut wm = [0.0f32; 8];
+        for (j, (w, m)) in ws.iter_mut().zip(wm.iter_mut()).enumerate() {
+            let (sc, mn) = q4k_scale_min(j, &b[4..16]);
+            *w = d * sc as f32;
+            *m = dmin * mn as f32;
+        }
+        tmp.fill(0.0);
+        // SAFETY: the CPU has V; the block has 128 bytes of qs at 16, each vector
+        // has 256 values from super-block i on, and tmp has one value for each.
+        unsafe {
+            rvv::skyla_rv_dot_q4k_many(
+                b[16..].as_ptr(),
+                self.q.qs[256 * i..].as_ptr(),
+                self.n,
+                out.len(),
+                ws.as_ptr(),
+                self.q.d[8 * i..].as_ptr(),
+                tmp.as_mut_ptr(),
+            )
+        };
+        let blocks = self.n / BLOCK;
+        for (t, (o, v)) in out.iter_mut().zip(tmp.iter()).enumerate() {
+            let mut mins = 0.0f32;
+            for (j, m) in wm.iter().enumerate() {
+                let k = t * blocks + 8 * i + j;
+                mins += m * self.q.d[k] * self.q.sums[k] as f32;
+            }
+            *o += v - mins;
+        }
+    }
+
+    fn dot_q6k(&self, i: usize, b: &[u8; 210], tmp: &mut [f32], out: &mut [f32]) {
+        let d = f16(&b[208..]);
+        let ws: [f32; 16] = std::array::from_fn(|s| d * (b[192 + s] as i8) as f32);
+        tmp.fill(0.0);
+        // SAFETY: the CPU has V; the block has 210 bytes, each vector has 256
+        // values from super-block i on, and tmp has one value for each.
+        unsafe {
+            rvv::skyla_rv_dot_q6k_many(
+                b.as_ptr(),
+                self.q.qs[256 * i..].as_ptr(),
+                self.n,
+                out.len(),
+                ws.as_ptr(),
+                self.q.d[8 * i..].as_ptr(),
+                tmp.as_mut_ptr(),
+            )
+        };
+        out.iter_mut().zip(tmp.iter()).for_each(|(o, t)| *o += t);
+    }
+}
+
 fn f16(b: &[u8]) -> f32 {
     half::f16::from_le_bytes([b[0], b[1]]).to_f32()
 }
@@ -318,6 +523,41 @@ mod tests {
     #[test]
     fn q6k() {
         check(DType::Q6K, 210, 256, &[208]);
+    }
+
+    /// The many-token kernels must give exactly the single-token values.
+    fn check_many(dtype: DType, bytes: usize, values: usize, scales: &[usize]) {
+        if skip() {
+            return;
+        }
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for (blocks, tokens) in [(1, 1), (3, 5), (10, 2), (70, 7)] {
+            let r = row(&mut rng, bytes, blocks, scales);
+            let n = values * blocks;
+            let xs = rng.floats(n * tokens);
+            let many = Q8Rows::quantize(&xs, n).unwrap();
+            let mut out = vec![0.0f32; tokens];
+            assert!(many.dot(dtype, &r, &mut out));
+            for (t, x) in xs.chunks(n).enumerate() {
+                let want = Q8::quantize(x).unwrap().dot(dtype, &r).unwrap();
+                assert_eq!(out[t], want, "{dtype:?} x{blocks}, token {t} of {tokens}");
+            }
+        }
+    }
+
+    #[test]
+    fn q8_0_many() {
+        check_many(DType::Q8_0, 34, 32, &[0]);
+    }
+
+    #[test]
+    fn q4k_many() {
+        check_many(DType::Q4K, 144, 256, &[0, 2]);
+    }
+
+    #[test]
+    fn q6k_many() {
+        check_many(DType::Q6K, 210, 256, &[208]);
     }
 
     #[test]

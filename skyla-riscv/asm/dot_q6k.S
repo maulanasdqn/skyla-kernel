@@ -85,4 +85,6 @@ skyla_rv_dot_q6k:
     q6k_group 80, 176, 144, 36
     ret
     .size skyla_rv_dot_q6k, . - skyla_rv_dot_q6k
+    .purgem q6k_acc
+    .purgem q6k_group
     .option pop
