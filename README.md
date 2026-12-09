@@ -140,6 +140,13 @@ The GPU engine does not run on RISC-V. Use the `skyla-cpu` command of [skyla-pla
    ./skyla-cpu chat path/to/model.gguf
    ```
 
+4. Measure the speeds with a 128-token prompt and 64 generated tokens. `--threads` sets the number of worker threads:
+
+   ```sh
+   ./skyla-cpu bench path/to/model.gguf
+   ./skyla-cpu --threads 4 bench path/to/model.gguf
+   ```
+
 The `generate` example of `skyla-ref` generates from token ids, for tests:
 
 ```sh
