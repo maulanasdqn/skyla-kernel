@@ -3,6 +3,7 @@ use crate::ffn::Ffn;
 use crate::ops::{dot, rmsnorm, rmsnorm_inplace, sigmoid, softmax};
 use crate::{rope_neox, Config, Matrix};
 use anyhow::Result;
+use rayon::prelude::*;
 use skyla_gguf::Gguf;
 
 struct Attention<'a> {
@@ -149,24 +150,22 @@ impl<'a> Model<'a> {
         let n_rep = c.n_head / c.n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
         let mut attn = vec![0.0f32; c.n_head * hd];
-        let mut scores = vec![0.0f32; self.pos + 1];
-        for h in 0..c.n_head {
+        let (keys, values, n_pos) = (&self.k_cache[l], &self.v_cache[l], self.pos + 1);
+        attn.par_chunks_mut(hd).enumerate().for_each(|(h, oh)| {
             let base = (h / n_rep) * hd;
             let qh = &qg[h * q_width..][..hd];
-            for (p, s) in scores.iter_mut().enumerate() {
-                *s = dot(qh, &self.k_cache[l][p * kv_dim + base..][..hd]) * scale;
-            }
+            let mut scores: Vec<f32> = (0..n_pos)
+                .map(|p| dot(qh, &keys[p * kv_dim + base..][..hd]) * scale)
+                .collect();
             softmax(&mut scores);
-            let oh = &mut attn[h * hd..(h + 1) * hd];
-            oh.fill(0.0);
             for (p, &w) in scores.iter().enumerate() {
-                skyla_riscv::axpy(oh, w, &self.v_cache[l][p * kv_dim + base..][..hd]);
+                skyla_riscv::axpy(oh, w, &values[p * kv_dim + base..][..hd]);
             }
             if c.attn_gate {
                 let gate = &qg[h * q_width + hd..][..hd];
                 oh.iter_mut().zip(gate).for_each(|(o, g)| *o *= sigmoid(*g));
             }
-        }
+        });
         at.wo.matvec(&attn, out);
     }
 }

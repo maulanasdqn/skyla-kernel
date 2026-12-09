@@ -1,4 +1,5 @@
 use anyhow::{ensure, Result};
+use rayon::prelude::*;
 use skyla_gguf::{dequantize, DType, Gguf};
 use skyla_riscv::Q8;
 
@@ -55,21 +56,15 @@ impl<'a> Matrix<'a> {
         scratch.iter().zip(x).map(|(a, b)| a * b).sum()
     }
 
+    /// y = W x on all cores. The rayon pool keeps its threads between
+    /// calls, so a token does not start a thread for each product.
     pub fn matvec(&self, x: &[f32], y: &mut [f32]) {
         assert_eq!((x.len(), y.len()), (self.n_in, self.n_out));
-        let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let per = self.n_out.div_ceil(threads);
         let q8 = Q8::quantize(x);
         let q8 = q8.as_ref();
-        std::thread::scope(|s| {
-            for (t, ys) in y.chunks_mut(per).enumerate() {
-                s.spawn(move || {
-                    let mut row = vec![0.0f32; self.n_in];
-                    for (i, yi) in ys.iter_mut().enumerate() {
-                        *yi = self.dot(t * per + i, x, q8, &mut row);
-                    }
-                });
-            }
-        });
+        y.par_iter_mut()
+            .enumerate()
+            .with_min_len(16)
+            .for_each_init(|| vec![0.0f32; self.n_in], |row, (r, yi)| *yi = self.dot(r, x, q8, row));
     }
 }

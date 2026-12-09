@@ -118,7 +118,7 @@ Rust unpacks the f16 and 6-bit block scales. The assembly does the vector work.
 | Detection | The Linux `riscv_hwprobe` system call, Linux 6.4 or later |
 | Without V | The CPU forward pass uses its portable Rust code |
 
-The GPU engine does not run on RISC-V. Use the `generate` example of `skyla-ref`:
+The GPU engine does not run on RISC-V. Use the `skyla-cpu` command of [skyla-platform](https://github.com/maulanasdqn/skyla-platform) for a chat. It runs the CPU forward pass with a thread pool on all cores.
 
 1. Add the target:
 
@@ -126,18 +126,25 @@ The GPU engine does not run on RISC-V. Use the `generate` example of `skyla-ref`
    rustup target add riscv64gc-unknown-linux-musl
    ```
 
-2. Build a static binary. The Rust linker and the musl files that come with the target are sufficient:
+2. Build a static binary in skyla-platform. The Rust linker and the musl files that come with the target are sufficient:
 
    ```sh
    export RUSTFLAGS="-C linker=rust-lld -C target-feature=+crt-static -C link-self-contained=yes"
-   cargo build --release --target riscv64gc-unknown-linux-musl -p skyla-ref --example generate
+   cargo build --release --target riscv64gc-unknown-linux-musl -p skyla-cpu
    ```
 
-3. Copy `target/riscv64gc-unknown-linux-musl/release/examples/generate` to the board, then run it:
+3. Copy `target/riscv64gc-unknown-linux-musl/release/skyla-cpu` to the board, then start a chat:
 
    ```sh
-   ./generate path/to/model.gguf 785,6722,315,9625,374 8
+   ./skyla-cpu chat path/to/model.gguf
    ```
+
+The `generate` example of `skyla-ref` generates from token ids, for tests:
+
+```sh
+cargo build --release --target riscv64gc-unknown-linux-musl -p skyla-ref --example generate
+./generate path/to/model.gguf 785,6722,315,9625,374 8
+```
 
 To test without a board, run the binaries in QEMU user mode on Linux:
 
