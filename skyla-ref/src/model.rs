@@ -70,7 +70,7 @@ impl<'a> Model<'a> {
         let token_embd = Matrix::new(g, "token_embd.weight")?;
         let output = match g.tensors.contains_key("output.weight") {
             true => Matrix::new(g, "output.weight")?,
-            false => token_embd,
+            false => token_embd.clone(),
         };
         Ok(Self {
             k_cache: vec![Vec::new(); config.n_layer],

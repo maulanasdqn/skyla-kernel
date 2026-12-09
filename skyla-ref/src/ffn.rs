@@ -19,7 +19,7 @@ pub enum Ffn<'a> {
 }
 
 /// The FFN for one or more tokens: n holds n_in values for each.
-fn swiglu(gate: Matrix, up: Matrix, down: Matrix, n: &[f32], out: &mut [f32]) {
+fn swiglu(gate: &Matrix, up: &Matrix, down: &Matrix, n: &[f32], out: &mut [f32]) {
     let tokens = n.len() / gate.n_in;
     let mut g = vec![0.0f32; tokens * gate.n_out];
     let mut u = vec![0.0f32; tokens * up.n_out];
@@ -60,7 +60,7 @@ impl<'a> Ffn<'a> {
     /// The FFN for one or more tokens. A MoE layer routes each token on its own.
     pub fn forward(&self, n: &[f32], out: &mut [f32]) {
         match self {
-            Self::Dense { gate, up, down } => swiglu(*gate, *up, *down, n, out),
+            Self::Dense { gate, up, down } => swiglu(gate, up, down, n, out),
             Self::Moe {
                 router,
                 gate,
@@ -73,7 +73,7 @@ impl<'a> Ffn<'a> {
                     out.fill(0.0);
                     let mut y = vec![0.0f32; out.len()];
                     for (e, w) in route(router, n, *used) {
-                        swiglu(gate.expert(e), up.expert(e), down.expert(e), n, &mut y);
+                        swiglu(&gate.expert(e), &up.expert(e), &down.expert(e), n, &mut y);
                         out.iter_mut().zip(&y).for_each(|(o, y)| *o += w * y);
                     }
                 }

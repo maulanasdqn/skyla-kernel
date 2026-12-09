@@ -85,6 +85,16 @@ mod arch {
 
     kernels!("C", skyla_rv_);
 
+    pub const Q8_0X4: bool = false;
+
+    pub unsafe fn dot_q8_0x4(_: *const u8, _: *const i8, _: *const f32, _: usize, _: *mut f32) {
+        unreachable!()
+    }
+
+    pub unsafe fn gemm_q8_0x4(_: *const u8, _: *const i8, _: usize, _: usize, _: *const f32, _: usize, _: *mut f32) {
+        unreachable!()
+    }
+
     pub const NAME: &str = "RISC-V vector kernels";
     /// Whether the Q8_0 kernels read the f16 row scales themselves.
     pub const Q8_0_ROW_SCALES: bool = false;
@@ -134,6 +144,16 @@ mod arch {
 
     kernels!("sysv64", skyla_x86_);
 
+    pub const Q8_0X4: bool = false;
+
+    pub unsafe fn dot_q8_0x4(_: *const u8, _: *const i8, _: *const f32, _: usize, _: *mut f32) {
+        unreachable!()
+    }
+
+    pub unsafe fn gemm_q8_0x4(_: *const u8, _: *const i8, _: usize, _: usize, _: *const f32, _: usize, _: *mut f32) {
+        unreachable!()
+    }
+
     pub const NAME: &str = "AVX2 kernels";
     pub const Q8_0_ROW_SCALES: bool = false;
     /// Scratch values for each vector in the many-token kernels: an 8-lane
@@ -159,8 +179,28 @@ mod arch {
     core::arch::global_asm!(include_str!("../asm/aarch64/dot_q8_0_many.S"), options(raw));
     core::arch::global_asm!(include_str!("../asm/aarch64/dot_q4k_many.S"), options(raw));
     core::arch::global_asm!(include_str!("../asm/aarch64/dot_q6k_many.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/dot_q8_0x4.S"), options(raw));
+    core::arch::global_asm!(include_str!("../asm/aarch64/gemm_q8_0x4.S"), options(raw));
 
     kernels!("C", skyla_a64_);
+
+    extern "C" {
+        #[link_name = "skyla_a64_dot_q8_0x4"]
+        pub fn dot_q8_0x4(group: *const u8, xq: *const i8, xd: *const f32, blocks: usize, out: *mut f32);
+        #[link_name = "skyla_a64_gemm_q8_0x4"]
+        pub fn gemm_q8_0x4(
+            group: *const u8,
+            xq: *const i8,
+            stride: usize,
+            tokens: usize,
+            xd: *const f32,
+            blocks: usize,
+            out: *mut f32,
+        );
+    }
+
+    /// Whether the Q8_0x4 kernels for four interleaved rows exist.
+    pub const Q8_0X4: bool = true;
 
     pub const NAME: &str = "NEON dot-product kernels";
     /// The Q8_0 kernels convert the f16 row scales themselves and take the
@@ -184,6 +224,17 @@ mod arch {
 )))]
 #[allow(clippy::too_many_arguments)]
 mod arch {
+
+    pub const Q8_0X4: bool = false;
+
+    pub unsafe fn dot_q8_0x4(_: *const u8, _: *const i8, _: *const f32, _: usize, _: *mut f32) {
+        unreachable!()
+    }
+
+    pub unsafe fn gemm_q8_0x4(_: *const u8, _: *const i8, _: usize, _: usize, _: *const f32, _: usize, _: *mut f32) {
+        unreachable!()
+    }
+
     pub const NAME: &str = "";
     pub const Q8_0_ROW_SCALES: bool = false;
     pub const OUT_LANES: usize = 1;
@@ -569,6 +620,83 @@ impl Q8Rows {
     }
 }
 
+/// Rows in one group of the Q8_0x4 layout.
+pub const X4_ROWS: usize = 4;
+/// Bytes of one block of a Q8_0x4 group: four f16 scales and 4 x 32 values.
+const X4_BLOCK: usize = 8 + 4 * BLOCK;
+
+/// Copies a Q8_0 matrix of `n_out` rows into the Q8_0x4 layout, in which
+/// each group of four rows stores, for each block, the four f16 scales and
+/// then each 4-byte group of the four rows side by side. One sdot by element
+/// then computes four rows at once. Returns None when this CPU has no Q8_0x4
+/// kernels or n_out is not a multiple of four.
+pub fn pack_q8_0x4(data: &[u8], n_in: usize, n_out: usize) -> Option<Vec<u8>> {
+    if !available() || !arch::Q8_0X4 || !n_out.is_multiple_of(X4_ROWS) || !n_in.is_multiple_of(BLOCK) {
+        return None;
+    }
+    let blocks = n_in / BLOCK;
+    let row_bytes = blocks * 34;
+    assert_eq!(data.len(), row_bytes * n_out);
+    let mut out = vec![0u8; data.len()];
+    for (g, dst) in out.chunks_mut(blocks * X4_BLOCK).enumerate() {
+        let rows = &data[g * X4_ROWS * row_bytes..][..X4_ROWS * row_bytes];
+        for (b, d) in dst.chunks_mut(X4_BLOCK).enumerate() {
+            for r in 0..X4_ROWS {
+                let src = &rows[r * row_bytes + b * 34..][..34];
+                d[2 * r..2 * r + 2].copy_from_slice(&src[..2]);
+                for k in 0..BLOCK / 4 {
+                    d[8 + 16 * k + 4 * r..][..4].copy_from_slice(&src[2 + 4 * k..][..4]);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+impl Q8 {
+    /// The four rows of one Q8_0x4 group times this vector.
+    pub fn dot_q8_0x4(&self, group: &[u8]) -> [f32; X4_ROWS] {
+        let blocks = self.d.len();
+        assert_eq!(group.len(), blocks * X4_BLOCK);
+        let mut out = [0.0f32; X4_ROWS];
+        // SAFETY: packing checked the CPU; the group has `blocks` blocks, and qs
+        // and d hold the vector for them.
+        unsafe {
+            arch::dot_q8_0x4(
+                group.as_ptr(),
+                self.qs.as_ptr(),
+                self.d.as_ptr(),
+                blocks,
+                out.as_mut_ptr(),
+            )
+        };
+        out
+    }
+}
+
+impl Q8Rows {
+    /// The four rows of one Q8_0x4 group times each vector: out[4 t + r] is
+    /// row r times vector t. The values are the same as [`Q8::dot_q8_0x4`].
+    pub fn dot_q8_0x4(&self, group: &[u8], out: &mut [f32]) {
+        let blocks = self.n / BLOCK;
+        assert_eq!(group.len(), blocks * X4_BLOCK);
+        assert_eq!(out.len(), self.rows() * X4_ROWS);
+        // SAFETY: packing checked the CPU; each vector has the values and scales
+        // of all the blocks, and out has four values for each vector.
+        unsafe {
+            arch::gemm_q8_0x4(
+                group.as_ptr(),
+                self.q.qs.as_ptr(),
+                self.n,
+                self.rows(),
+                self.q.d.as_ptr(),
+                blocks,
+                out.as_mut_ptr(),
+            )
+        };
+    }
+}
+
 fn f16(b: &[u8]) -> f32 {
     half::f16::from_le_bytes([b[0], b[1]]).to_f32()
 }
@@ -692,6 +820,40 @@ mod tests {
     #[test]
     fn q6k_many() {
         check_many(DType::Q6K, 210, 256, &[208]);
+    }
+
+    #[test]
+    fn q8_0x4() {
+        if skip() || !arch::Q8_0X4 {
+            return;
+        }
+        let mut rng = Rng(99);
+        for (blocks, n_out, tokens) in [(1, 4, 1), (3, 8, 5), (32, 12, 9), (96, 8, 4)] {
+            let n_in = 32 * blocks;
+            let r = row(&mut rng, 34, blocks * n_out, &[0]);
+            let packed = pack_q8_0x4(&r, n_in, n_out).unwrap();
+            let xs = rng.floats(n_in * tokens);
+            let many = Q8Rows::quantize(&xs, n_in).unwrap();
+            let mut out = vec![0.0f32; tokens * 4];
+            for (g, group) in packed.chunks(packed.len() / (n_out / 4)).enumerate() {
+                many.dot_q8_0x4(group, &mut out);
+                for (t, x) in xs.chunks(n_in).enumerate() {
+                    let q = Q8::quantize(x).unwrap();
+                    let single = q.dot_q8_0x4(group);
+                    for k in 0..4 {
+                        assert_eq!(out[4 * t + k], single[k], "x{blocks} group {g} token {t} row {k}");
+                        let row_bytes = &r[(4 * g + k) * blocks * 34..][..blocks * 34];
+                        let want = q.dot(DType::Q8_0, row_bytes).unwrap();
+                        let size: f32 = row_bytes.len() as f32;
+                        assert!(
+                            (single[k] - want).abs() <= 1e-4 * size,
+                            "x{blocks}: {} vs {want}",
+                            single[k]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
